@@ -443,3 +443,521 @@ int mxuti_scan_to_text(const mxuti_scan_result *r, char **out, size_t *out_len,
     (void)err; (void)errlen;
     return 0;
 }
+
+/* ============================================================
+ * Catalogue: discover + tinydata + handshake
+ * ============================================================ */
+
+#include <time.h>
+#include <sys/wait.h>
+
+static int name_safe(const char *n) {
+    if (!n || !*n) return 0;
+    for (int i = 0; n[i]; i++) {
+        if (!( (n[i] >= 'a' && n[i] <= 'z') ||
+               (n[i] >= 'A' && n[i] <= 'Z') ||
+               (n[i] >= '0' && n[i] <= '9') ||
+               n[i] == '-' || n[i] == '_' || n[i] == '.' || n[i] == '+' ))
+            return 0;
+    }
+    return 1;
+}
+
+static void iso_now(char *out, size_t outlen) {
+    time_t t = time(NULL);
+    struct tm tmv;
+    gmtime_r(&t, &tmv);
+    strftime(out, outlen, "%Y-%m-%dT%H:%M:%SZ", &tmv);
+}
+
+static mxuti_catalogue_entry *cat_find(mxuti_catalogue_result *r, const char *name) {
+    for (int i = 0; i < r->n_entries; i++)
+        if (!strcmp(r->entries[i].name, name)) return &r->entries[i];
+    return NULL;
+}
+
+static void cat_add_source(mxuti_catalogue_entry *e, const char *src) {
+    for (int i = 0; i < e->n_sources; i++)
+        if (!strcmp(e->sources[i], src)) return;
+    if (e->n_sources >= MXUTI_CATALOGUE_MAX_SOURCES) return;
+    path_copy(e->sources[e->n_sources], sizeof(e->sources[e->n_sources]), src);
+    e->n_sources++;
+}
+
+static mxuti_catalogue_entry *cat_get(mxuti_catalogue_result *r, const char *name) {
+    mxuti_catalogue_entry *e = cat_find(r, name);
+    if (e) return e;
+    if (r->n_entries >= MXUTI_CATALOGUE_MAX_ITEMS) return NULL;
+    e = &r->entries[r->n_entries++];
+    memset(e, 0, sizeof(*e));
+    path_copy(e->name, sizeof(e->name), name);
+    snprintf(e->installed, sizeof(e->installed), "none");
+    iso_now(e->discovered_at, sizeof(e->discovered_at));
+    return e;
+}
+
+static void cat_add_format(mxuti_catalogue_entry *e, const char *fmt) {
+    if (strstr(e->formats, fmt)) return;
+    if (e->formats[0]) strncat(e->formats, ",", sizeof(e->formats) - strlen(e->formats) - 1);
+    strncat(e->formats, fmt, sizeof(e->formats) - strlen(e->formats) - 1);
+}
+
+static int has_file(const char *dir, const char *fname, char *out, size_t outlen) {
+    char p[4096];
+    size_t dl = strlen(dir), fl = strlen(fname);
+    if (dl + fl + 2 > sizeof(p)) return 0;
+    memcpy(p, dir, dl);
+    p[dl] = '/';
+    memcpy(p + dl + 1, fname, fl);
+    p[dl + fl + 1] = 0;
+    struct stat st;
+    if (stat(p, &st) == 0 && S_ISREG(st.st_mode)) {
+        if (out && outlen) path_copy(out, outlen, p);
+        return 1;
+    }
+    return 0;
+}
+
+/* If dir has PURPOSE, ECOSYSTEM.md, LICENSE, or bin/ subdir: treat as app */
+static int looks_like_app_dir(const char *dir, const char *name) {
+    (void)name;
+    char tmp[4096];
+    if (has_file(dir, "PURPOSE", tmp, sizeof(tmp))) return 1;
+    if (has_file(dir, "ECOSYSTEM.md", tmp, sizeof(tmp))) return 1;
+    if (has_file(dir, "README.md", tmp, sizeof(tmp))) {
+        if (has_file(dir, "LICENSE", tmp, sizeof(tmp)) ||
+            has_file(dir, "COPYING", tmp, sizeof(tmp))) return 1;
+    }
+    size_t dl = strlen(dir);
+    if (dl + 5 <= sizeof(tmp)) {
+        memcpy(tmp, dir, dl);
+        memcpy(tmp + dl, "/bin", 4);
+        tmp[dl + 4] = 0;
+        struct stat st;
+        if (stat(tmp, &st) == 0 && S_ISDIR(st.st_mode)) return 1;
+    }
+    if (dl + 5 <= sizeof(tmp)) {
+        memcpy(tmp, dir, dl);
+        memcpy(tmp + dl, "/src", 4);
+        tmp[dl + 4] = 0;
+        struct stat st;
+        if (stat(tmp, &st) == 0 && S_ISDIR(st.st_mode)) return 1;
+    }
+    return 0;
+}
+
+static void scan_apps_shallow(mxuti_catalogue_result *r, const char *base) {
+    DIR *d = opendir(base);
+    if (!d) return;
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (ent->d_name[0] == '.') continue;
+        if (!name_safe(ent->d_name)) continue;
+        char path[4096];
+        snprintf(path, sizeof(path), "%s/%s", base, ent->d_name);
+        struct stat st;
+        if (stat(path, &st) != 0) continue;
+
+        if (S_ISDIR(st.st_mode) && looks_like_app_dir(path, ent->d_name)) {
+            mxuti_catalogue_entry *e = cat_get(r, ent->d_name);
+            if (!e) continue;
+            cat_add_format(e, "source");
+            cat_add_source(e, path);
+            e->has_source = 1;
+        } else if (S_ISREG(st.st_mode)) {
+            size_t n = strlen(ent->d_name);
+            char name[128] = {0};
+            if (n > 4 && !strcmp(ent->d_name + n - 4, ".deb")) {
+                size_t i = 0;
+                while (i < n && ent->d_name[i] != '_' && ent->d_name[i] != '.' && i < 127) { name[i] = ent->d_name[i]; i++; }
+                name[i] = 0;
+                if (name_safe(name)) {
+                    mxuti_catalogue_entry *e = cat_get(r, name);
+                    if (e) { cat_add_format(e, "deb"); cat_add_source(e, path); }
+                }
+            } else if (n > 9 && !strcmp(ent->d_name + n - 9, ".AppImage")) {
+                size_t i = 0;
+                while (i + 9 < n && i < 127) { name[i] = ent->d_name[i]; i++; }
+                name[i] = 0;
+                if (name_safe(name)) {
+                    mxuti_catalogue_entry *e = cat_get(r, name);
+                    if (e) { cat_add_format(e, "appimage"); cat_add_source(e, path); }
+                }
+            } else if ((n > 4 && !strcmp(ent->d_name + n - 4, ".com")) ||
+                       (n > 4 && !strcmp(ent->d_name + n - 4, ".ape"))) {
+                size_t i = 0;
+                while (i + 4 < n && i < 127) { name[i] = ent->d_name[i]; i++; }
+                name[i] = 0;
+                if (name_safe(name)) {
+                    mxuti_catalogue_entry *e = cat_get(r, name);
+                    if (e) { cat_add_format(e, "cosmocc"); cat_add_source(e, path); }
+                }
+            }
+        }
+    }
+    closedir(d);
+}
+
+static void scan_bin_dir(mxuti_catalogue_result *r, const char *base, int create) {
+    DIR *d = opendir(base);
+    if (!d) return;
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (ent->d_name[0] == '.') continue;
+        if (!name_safe(ent->d_name)) continue;
+        char path[4096];
+        snprintf(path, sizeof(path), "%s/%s", base, ent->d_name);
+        struct stat st;
+        if (stat(path, &st) != 0) continue;
+        if (!S_ISREG(st.st_mode)) continue;
+        if (!(st.st_mode & S_IXUSR)) continue;
+        mxuti_catalogue_entry *e = create ? cat_get(r, ent->d_name) : cat_find(r, ent->d_name);
+        if (!e) continue;
+        cat_add_format(e, "binary");
+        cat_add_source(e, path);
+    }
+    closedir(d);
+}
+
+static void scan_desktop_dir(mxuti_catalogue_result *r, const char *base, int create) {
+    DIR *d = opendir(base);
+    if (!d) return;
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        size_t n = strlen(ent->d_name);
+        if (n <= 8 || strcmp(ent->d_name + n - 8, ".desktop")) continue;
+        char name[128];
+        size_t i = 0;
+        while (i < n - 8 && i < 127) { name[i] = ent->d_name[i]; i++; }
+        name[i] = 0;
+        if (!name_safe(name)) continue;
+        char path[4096];
+        snprintf(path, sizeof(path), "%s/%s", base, ent->d_name);
+        mxuti_catalogue_entry *e = create ? cat_get(r, name) : cat_find(r, name);
+        if (!e) continue;
+        cat_add_format(e, "desktop");
+        cat_add_source(e, path);
+        /* read Comment= */
+        size_t llen = 0;
+        char *data = read_file(path, &llen);
+        if (data) {
+            char *line = data;
+            while (line && *line) {
+                if (!strncmp(line, "Comment=", 8)) {
+                    char *nl = strchr(line, '\n');
+                    if (nl) *nl = 0;
+                    if (!e->license[0]) { /* reuse license field for nothing else yet */ }
+                    (void)line;
+                    break;
+                }
+                line = strchr(line, '\n');
+                if (line) line++;
+            }
+            free(data);
+        }
+    }
+    closedir(d);
+}
+
+static void scan_doc_dir(mxuti_catalogue_result *r, const char *base) {
+    DIR *d = opendir(base);
+    if (!d) return;
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (ent->d_name[0] == '.') continue;
+        if (!name_safe(ent->d_name)) continue;
+        char path[4096];
+        snprintf(path, sizeof(path), "%s/%s", base, ent->d_name);
+        struct stat st;
+        if (stat(path, &st) != 0 || !S_ISDIR(st.st_mode)) continue;
+        char tmp[4096];
+        int is_app = 0;
+        if (has_file(path, "PURPOSE", tmp, sizeof(tmp))) is_app = 1;
+        else if (has_file(path, "mxuti-manifest.json", tmp, sizeof(tmp))) is_app = 1;
+        if (!is_app) continue;
+        mxuti_catalogue_entry *e = cat_get(r, ent->d_name);
+        if (!e) continue;
+        path_copy(e->doc_dir, sizeof(e->doc_dir), path);
+        cat_add_source(e, path);
+        char lic[4096];
+        if (has_file(path, "LICENSE", lic, sizeof(lic)) ||
+            has_file(path, "COPYING", lic, sizeof(lic))) {
+            size_t llen = 0;
+            char *data = read_file(lic, &llen);
+            if (data) {
+                /* extract first line as license marker */
+                size_t j = 0;
+                while (j < llen && j < sizeof(e->license) - 1 &&
+                       data[j] != '\n' && data[j] != '\r') {
+                    e->license[j] = data[j]; j++;
+                }
+                e->license[j] = 0;
+                free(data);
+            }
+        }
+        /* source is present if PURPOSE + .c files */
+        if (has_file(path, "tinydata.c", tmp, sizeof(tmp))) e->has_source = 1;
+        snprintf(tmp, sizeof(tmp), "%s/PURPOSE", path);
+        struct stat s2;
+        if (stat(tmp, &s2) == 0) e->has_source = 1;
+    }
+    closedir(d);
+}
+
+static void detect_installed(mxuti_catalogue_result *r) {
+    /* Check ~/.local/bin, /usr/bin, /usr/local/bin for each name */
+    const char *home = getenv("HOME");
+    char buf[4096];
+    for (int i = 0; i < r->n_entries; i++) {
+        mxuti_catalogue_entry *e = &r->entries[i];
+        if (home) {
+            snprintf(buf, sizeof(buf), "%s/.local/bin/%s", home, e->name);
+            if (access(buf, X_OK) == 0) {
+                path_copy(e->installed, sizeof(e->installed), "binary");
+                continue;
+            }
+        }
+        snprintf(buf, sizeof(buf), "/usr/bin/%s", e->name);
+        if (access(buf, X_OK) == 0) {
+            path_copy(e->installed, sizeof(e->installed), "usrbin");
+            continue;
+        }
+        snprintf(buf, sizeof(buf), "/usr/local/bin/%s", e->name);
+        if (access(buf, X_OK) == 0) {
+            path_copy(e->installed, sizeof(e->installed), "localbin");
+            continue;
+        }
+    }
+}
+
+int mxuti_catalogue_discover(const char **extra_paths, int n_extra,
+                              mxuti_catalogue_result *out,
+                              char *err, size_t errlen) {
+    memset(out, 0, sizeof(*out));
+    const char *home = getenv("HOME");
+    if (!home) { snprintf(err, errlen, "HOME not set"); return -1; }
+
+    char p[4096];
+
+    /* Home-relative app sources */
+    const char *home_subdirs[] = {
+        "mayuunix", "forkrepo", "forkstore",
+        "forge", "forge-dist", "forge-pages",
+        "PROJECTS", "Downloads", "Desktop", NULL
+    };
+    for (int i = 0; home_subdirs[i]; i++) {
+        snprintf(p, sizeof(p), "%s/%s", home, home_subdirs[i]);
+        scan_apps_shallow(out, p);
+    }
+    /* Downloads sub-folders */
+    const char *dl_sub[] = { "MayuuniX-debs", "mayuunix debs", "MayuuniX-latest", NULL };
+    for (int i = 0; dl_sub[i]; i++) {
+        snprintf(p, sizeof(p), "%s/Downloads/%s", home, dl_sub[i]);
+        scan_apps_shallow(out, p);
+    }
+
+    /* Binaries: ~/.local/bin creates; system paths enrich only */
+    snprintf(p, sizeof(p), "%s/.local/bin", home); scan_bin_dir(out, p, 0);
+    scan_bin_dir(out, "/usr/local/bin", 0);
+    scan_bin_dir(out, "/usr/bin", 0);
+
+    /* Desktop entries: user creates; system enriches only */
+    snprintf(p, sizeof(p), "%s/.local/share/applications", home); scan_desktop_dir(out, p, 1);
+    scan_desktop_dir(out, "/usr/share/applications", 0);
+
+    /* Installed docs */
+    scan_doc_dir(out, "/usr/share/doc");
+
+    /* Extra paths from caller */
+    for (int i = 0; i < n_extra; i++) scan_apps_shallow(out, extra_paths[i]);
+
+    detect_installed(out);
+
+    /* Drop entries with no sources (nothing found) */
+    int w = 0;
+    for (int i = 0; i < out->n_entries; i++) {
+        if (out->entries[i].n_sources > 0) {
+            if (w != i) out->entries[w] = out->entries[i];
+            w++;
+        }
+    }
+    out->n_entries = w;
+    (void)err; (void)errlen;
+    return 0;
+}
+
+static int run_cli(const char *const argv[], char *err, size_t errlen) {
+    pid_t pid = fork();
+    int status;
+    if (pid < 0) { snprintf(err, errlen, "fork: %s", strerror(errno)); return -1; }
+    if (pid == 0) {
+        int null = open("/dev/null", O_WRONLY);
+        if (null >= 0) { dup2(null, STDOUT_FILENO); if (null > 2) close(null); }
+        execvp(argv[0], (char *const *)argv);
+        _exit(127);
+    }
+    if (waitpid(pid, &status, 0) < 0) {
+        snprintf(err, errlen, "waitpid: %s", strerror(errno)); return -1;
+    }
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        snprintf(err, errlen, "%s exit %d", argv[0],
+                 WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+        return -1;
+    }
+    return 0;
+}
+
+static int cli_exists(const char *name, const char *const extra_dirs[], int n_extra) {
+    if (strchr(name, '/')) {
+        return access(name, X_OK) == 0;
+    }
+    /* try plain name (PATH) then extra dirs */
+    char buf[4096];
+    for (int i = 0; i < n_extra; i++) {
+        snprintf(buf, sizeof(buf), "%s/%s", extra_dirs[i], name);
+        if (access(buf, X_OK) == 0) return 1;
+    }
+    /* try PATH via command -v style */
+    const char *path = getenv("PATH");
+    if (path) {
+        char *copy = strdup(path);
+        if (copy) {
+            char *tok = strtok(copy, ":");
+            while (tok) {
+                snprintf(buf, sizeof(buf), "%s/%s", tok, name);
+                if (access(buf, X_OK) == 0) { free(copy); return 1; }
+                tok = strtok(NULL, ":");
+            }
+            free(copy);
+        }
+    }
+    return 0;
+}
+
+static int find_tinydata_cli(char *out, size_t outlen) {
+    const char *extra[] = {"/usr/local/bin", "/home/mayuu/forge/pool/bin", "/home/mayuu/forge-dist/pool/bin"};
+    const char *name = "tinydata-cli";
+    char buf[4096];
+    if (cli_exists(name, extra, 3)) {
+        for (int i = 0; i < 3; i++) {
+            snprintf(buf, sizeof(buf), "%s/%s", extra[i], name);
+            if (access(buf, X_OK) == 0) { path_copy(out, outlen, buf); return 0; }
+        }
+        path_copy(out, outlen, name);
+        return 0;
+    }
+    /* also look at ~/mayuunix/bin/tinydata */
+    const char *home = getenv("HOME");
+    if (home) {
+        snprintf(buf, sizeof(buf), "%s/mayuunix/bin/tinydata", home);
+        if (access(buf, X_OK) == 0) { path_copy(out, outlen, buf); return 0; }
+    }
+    return -1;
+}
+
+int mxuti_catalogue_write_tinydata(const mxuti_catalogue_result *r,
+                                    int *n_new, char *err, size_t errlen) {
+    *n_new = 0;
+    char td_cli[4096];
+    if (find_tinydata_cli(td_cli, sizeof(td_cli)) != 0) {
+        snprintf(err, errlen, "tinydata-cli not found");
+        return -1;
+    }
+
+    for (int i = 0; i < r->n_entries; i++) {
+        const mxuti_catalogue_entry *e = &r->entries[i];
+
+        /* Build JSON payload */
+        char payload[4096];
+        int n = snprintf(payload, sizeof(payload),
+            "{\"name\":\"%s\",\"installed\":\"%s\",\"formats\":\"%s\","
+            "\"has_source\":%s,\"license\":\"%s\",\"discovered_at\":\"%s\",\"sources\":[",
+            e->name, e->installed, e->formats,
+            e->has_source ? "true" : "false",
+            e->license[0] ? e->license : "unknown",
+            e->discovered_at);
+        if (n < 0 || (size_t)n >= sizeof(payload)) continue;
+        for (int j = 0; j < e->n_sources && (size_t)n < sizeof(payload) - 10; j++) {
+            n += snprintf(payload + n, sizeof(payload) - n,
+                          "%s\"%s\"", j ? "," : "", e->sources[j]);
+        }
+        if ((size_t)n >= sizeof(payload) - 3) continue;
+        n += snprintf(payload + n, sizeof(payload) - n, "]}");
+
+        const char *argv[] = { td_cli, "@mxuti", "put", e->name, payload, NULL };
+        char lerr[256];
+        if (run_cli(argv, lerr, sizeof(lerr)) != 0) {
+            /* Non-fatal: continue writing others */
+            continue;
+        }
+        (*n_new)++;
+    }
+    (void)err; (void)errlen;
+    return 0;
+}
+
+int mxuti_catalogue_handshake(char *err, size_t errlen) {
+    const char *extra[] = {"/usr/local/bin", "/usr/bin", NULL};
+    char hs[4096];
+    if (cli_exists("handshake", extra, 2)) {
+        path_copy(hs, sizeof(hs), "/usr/local/bin/handshake");
+        if (access(hs, X_OK) != 0) path_copy(hs, sizeof(hs), "handshake");
+    } else {
+        snprintf(err, errlen, "handshake not installed");
+        return -1;
+    }
+    const char *argv[] = { hs, "once", NULL };
+    return run_cli(argv, err, errlen);
+}
+
+int mxuti_catalogue_to_text(const mxuti_catalogue_result *r,
+                             char **out, size_t *out_len,
+                             char *err, size_t errlen) {
+    sbuf b = {0};
+    sb_printf(&b, "%-22s %-10s %-22s %-7s %s\n",
+              "NAME", "INSTALLED", "FORMATS", "SOURCE", "SOURCES");
+    sb_printf(&b, "---------------------- ---------- ---------------------- "
+                  "------- ------------------------------\n");
+    for (int i = 0; i < r->n_entries; i++) {
+        const mxuti_catalogue_entry *e = &r->entries[i];
+        sb_printf(&b, "%-22s %-10s %-22s %-7s %d\n",
+                  e->name,
+                  e->installed,
+                  e->formats[0] ? e->formats : "-",
+                  e->has_source ? "yes" : "-",
+                  e->n_sources);
+    }
+    if (r->n_entries == 0) sb_puts(&b, "(no MayuuniX apps discovered)\n");
+    *out = b.p; *out_len = b.len;
+    (void)err; (void)errlen;
+    return 0;
+}
+
+int mxuti_catalogue_to_json(const mxuti_catalogue_result *r,
+                             char **out, size_t *out_len,
+                             char *err, size_t errlen) {
+    sbuf b = {0};
+    sb_puts(&b, "{\"schema\":\"mxuti.catalogue.v1\",\"entries\":[");
+    for (int i = 0; i < r->n_entries; i++) {
+        const mxuti_catalogue_entry *e = &r->entries[i];
+        if (i) sb_puts(&b, ",");
+        sb_puts(&b, "{\"name\":"); sb_json(&b, e->name);
+        sb_puts(&b, ",\"installed\":"); sb_json(&b, e->installed);
+        sb_puts(&b, ",\"formats\":"); sb_json(&b, e->formats);
+        sb_puts(&b, ",\"has_source\":");
+        sb_puts(&b, e->has_source ? "true" : "false");
+        sb_puts(&b, ",\"license\":"); sb_json(&b, e->license);
+        sb_puts(&b, ",\"doc_dir\":"); sb_json(&b, e->doc_dir);
+        sb_puts(&b, ",\"discovered_at\":"); sb_json(&b, e->discovered_at);
+        sb_puts(&b, ",\"sources\":[");
+        for (int j = 0; j < e->n_sources; j++) {
+            if (j) sb_puts(&b, ",");
+            sb_json(&b, e->sources[j]);
+        }
+        sb_puts(&b, "]}");
+    }
+    sb_puts(&b, "]}");
+    *out = b.p; *out_len = b.len;
+    (void)err; (void)errlen;
+    return 0;
+}

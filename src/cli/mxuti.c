@@ -21,6 +21,7 @@ static int usage(void) {
         "usage:\n"
         "  mxuti version\n"
         "  mxuti about [--json]\n"
+        "  mxuti catalogue scan [--json] [--path <p>] [--no-write] [--no-handshake]\n"
         "  mxuti keygen <prefix>\n"
         "  mxuti key fingerprint <pubkey.pem>\n"
         "  mxuti generate library <spec.json> <outdir> [--build] [--sign <key.pem>]\n"
@@ -242,6 +243,69 @@ static int cmd_generate_library(int argc, char **argv) {
     return 0;
 }
 
+static int cmd_catalogue(int argc, char **argv) {
+    if (argc < 1) { fprintf(stderr, "mxuti: catalogue requires subcommand (scan|json)\n"); return usage(); }
+
+    int do_json = 0;
+    int do_handshake = 1;
+    int do_write = 1;
+    const char *extra[8] = {0};
+    int n_extra = 0;
+    int argi = 1;
+    const char *sub = argv[0];
+
+    while (argi < argc) {
+        if (!strcmp(argv[argi], "--json"))        { do_json = 1; argi++; }
+        else if (!strcmp(argv[argi], "--no-write")) { do_write = 0; argi++; }
+        else if (!strcmp(argv[argi], "--no-handshake")) { do_handshake = 0; argi++; }
+        else if (!strcmp(argv[argi], "--path") && argi + 1 < argc) {
+            if (n_extra < 8) extra[n_extra++] = argv[argi + 1];
+            argi += 2;
+        }
+        else { fprintf(stderr, "mxuti: catalogue unknown arg: %s\n", argv[argi]); return usage(); }
+    }
+
+    mxuti_catalogue_result *r = calloc(1, sizeof(*r));
+    if (!r) { fprintf(stderr, "mxuti: oom\n"); return 1; }
+
+    char err[512];
+    if (mxuti_catalogue_discover(extra, n_extra, r, err, sizeof(err)) != 0) {
+        fprintf(stderr, "mxuti: catalogue discover: %s\n", err);
+        free(r); return 1;
+    }
+
+    if (do_write) {
+        int n_new = 0;
+        char werr[256];
+        if (mxuti_catalogue_write_tinydata(r, &n_new, werr, sizeof(werr)) == 0) {
+            fprintf(stderr, "catalogue: wrote %d new record(s) to tinydata @mxuti\n", n_new);
+        } else {
+            fprintf(stderr, "catalogue: tinydata skipped: %s\n", werr);
+        }
+    }
+
+    if (do_handshake) {
+        char herr[256];
+        if (mxuti_catalogue_handshake(herr, sizeof(herr)) == 0) {
+            fprintf(stderr, "catalogue: handshake scan triggered\n");
+        } else {
+            fprintf(stderr, "catalogue: handshake skipped: %s\n", herr);
+        }
+    }
+
+    char *out = NULL;
+    size_t out_len = 0;
+    if (do_json) mxuti_catalogue_to_json(r, &out, &out_len, err, sizeof(err));
+    else         mxuti_catalogue_to_text(r, &out, &out_len, err, sizeof(err));
+    if (out) {
+        fwrite(out, 1, out_len, stdout);
+        free(out);
+    }
+    free(r);
+    (void)sub;
+    return 0;
+}
+
 static int cmd_about(const char *prog, int argc, char **argv) {
     int want_json = 0;
     for (int i = 0; i < argc; i++) {
@@ -385,6 +449,8 @@ int main(int argc, char **argv) {
     if (argc < 2) return usage();
     if (!strcmp(argv[1], "version")) { printf("mxuti %s\n", MXUTI_VERSION); return 0; }
     if (!strcmp(argv[1], "about")) return cmd_about(argv[0], argc - 2, argv + 2);
+    if (!strcmp(argv[1], "catalogue") && argc >= 3)
+        return cmd_catalogue(argc - 2, argv + 2);
     if (!strcmp(argv[1], "keygen") && argc == 3) return cmd_keygen(argv[2]);
     if (!strcmp(argv[1], "key") && argc == 4 && !strcmp(argv[2], "fingerprint"))
         return cmd_fingerprint(argv[3]);

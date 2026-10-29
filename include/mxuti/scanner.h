@@ -45,4 +45,45 @@ typedef struct {
 int mxuti_scan(const char *path, mxuti_scan_result *out, char *err, size_t errlen);
 int mxuti_scan_to_json(const mxuti_scan_result *r, char **out, size_t *out_len, char *err, size_t errlen);
 int mxuti_scan_to_text(const mxuti_scan_result *r, char **out, size_t *out_len, char *err, size_t errlen);
+
+/* --- Catalogue (discovery + tinydata + handshake) --- */
+
+#define MXUTI_CATALOGUE_MAX_ITEMS   512
+#define MXUTI_CATALOGUE_MAX_SOURCES 8
+
+typedef struct {
+    char name[128];
+    char version[64];
+    char formats[64];
+    char installed[16];
+    char license[64];
+    char doc_dir[512];
+    int  has_source;
+    int  n_sources;
+    char sources[MXUTI_CATALOGUE_MAX_SOURCES][512];
+    char discovered_at[32];
+} mxuti_catalogue_entry;
+
+typedef struct {
+    mxuti_catalogue_entry entries[MXUTI_CATALOGUE_MAX_ITEMS];
+    int n_entries;
+} mxuti_catalogue_result;
+
+int mxuti_catalogue_discover(const char **extra_paths, int n_extra,
+                              mxuti_catalogue_result *out,
+                              char *err, size_t errlen);
+
+int mxuti_catalogue_write_tinydata(const mxuti_catalogue_result *r,
+                                    int *n_new, char *err, size_t errlen);
+
+int mxuti_catalogue_handshake(char *err, size_t errlen);
+
+int mxuti_catalogue_to_text(const mxuti_catalogue_result *r,
+                             char **out, size_t *out_len,
+                             char *err, size_t errlen);
+
+int mxuti_catalogue_to_json(const mxuti_catalogue_result *r,
+                             char **out, size_t *out_len,
+                             char *err, size_t errlen);
+
 #endif
