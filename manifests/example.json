@@ -1,0 +1,46 @@
+{
+  "schema": "mxuti.manifest.v1",
+  "created_at": "2026-10-29T12:00:00Z",
+  "artifact": {
+    "id": "mx:artifact:example-library",
+    "name": "example-library",
+    "version": "1.0.0",
+    "type": "library",
+    "target": "linux-amd64",
+    "license": "MIT"
+  },
+  "source": {
+    "revision": "git:example-library@1.0.0",
+    "digest_algorithm": "sha256",
+    "digest": "0000000000000000000000000000000000000000000000000000000000000000"
+  },
+  "build": {
+    "generator_version": "mxuti 0.1.0-dev",
+    "compiler": "gcc",
+    "compiler_version": "12.2.0",
+    "build_system": "make",
+    "abi": "sysv",
+    "libc": "glibc",
+    "flags": ["-O2", "-fPIC"]
+  },
+  "dependencies": [],
+  "outputs": [
+    {
+      "path": "usr/lib/libexample.a",
+      "type": "static-library",
+      "size": 0,
+      "digest_algorithm": "sha256",
+      "digest": "0000000000000000000000000000000000000000000000000000000000000000"
+    }
+  ],
+  "tests": {
+    "status": "not_run",
+    "report_digest": null
+  },
+  "provenance": {
+    "generated_by": "mxuti",
+    "templates_digest": "0000000000000000000000000000000000000000000000000000000000000000",
+    "sbom_digest": null,
+    "sbom_format": null
+  }
+}

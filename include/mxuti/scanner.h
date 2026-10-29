@@ -1,0 +1,48 @@
+#ifndef MXUTI_SCANNER_H
+#define MXUTI_SCANNER_H
+#include <stddef.h>
+
+#define MXUTI_SCAN_MAX_ITEMS 256
+#define MXUTI_SCAN_MAX_KEYS  8
+#define MXUTI_SCAN_PATH_MAX  4096
+
+typedef struct {
+    char kind[32];    /* "manifest" | "deb" | "identity" | "trust-policy" | "key" | "robot-text" | "package" */
+    char path[MXUTI_SCAN_PATH_MAX];
+
+    char artifact_id[256];
+    char name[128];
+    char version[64];
+    char type[32];
+    char license[64];
+
+    int  has_signature;
+    int  sig_status;   /* 0=unknown 1=valid 2=invalid -1=missing */
+    char sig_path[MXUTI_SCAN_PATH_MAX];
+
+    int  has_identity;
+    char identity_id[256];
+    char identity_path[MXUTI_SCAN_PATH_MAX];
+
+    int  has_trust_policy;
+    char trust_policy_path[MXUTI_SCAN_PATH_MAX];
+
+    int  has_robot_text;
+    char robot_text_path[MXUTI_SCAN_PATH_MAX];
+
+    char file_sha256[65];
+
+    int  n_pubkeys;
+    char pubkey_paths[MXUTI_SCAN_MAX_KEYS][MXUTI_SCAN_PATH_MAX];
+    char pubkey_fps[MXUTI_SCAN_MAX_KEYS][65];
+} mxuti_scan_item;
+
+typedef struct {
+    mxuti_scan_item items[MXUTI_SCAN_MAX_ITEMS];
+    int n_items;
+} mxuti_scan_result;
+
+int mxuti_scan(const char *path, mxuti_scan_result *out, char *err, size_t errlen);
+int mxuti_scan_to_json(const mxuti_scan_result *r, char **out, size_t *out_len, char *err, size_t errlen);
+int mxuti_scan_to_text(const mxuti_scan_result *r, char **out, size_t *out_len, char *err, size_t errlen);
+#endif
