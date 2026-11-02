@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MXFDL-1.0 */
 /* MXUTI GTK3 control centre.
  * Calls the tested CLI. Contains no build, sign, package or trust
  * logic of its own — every action shells out to ./build/mxuti. */
@@ -7,6 +8,7 @@
 #include <string.h>
 #include <sys/wait.h>
 #include "mxuti/scanner.h"
+#include "mxuti/generator.h"
 
 static GtkWidget *output_view = NULL;
 static char mxuti_path[8192];
@@ -338,103 +340,311 @@ static GtkWidget *build_package_tab(void) {
 }
 
 
-/* ---- Scan tab ---- */
-static GtkWidget *scan_path_entry = NULL;
+/* ---- Automatic Library Catalogue ---- */
 static GtkWidget *scan_tree = NULL;
+static GtkWidget *scan_count = NULL;
+static GtkWidget *scan_category_filter = NULL;
+static GtkListStore *scan_store = NULL;
+
+
+typedef struct {
+    mxuti_catalogue_result result;
+    char error[512];
+    int rc;
+} ScanJob;
+
+static GtkWidget *scan_progress = NULL;
+static GtkWidget *scan_refresh_button = NULL;
+static gboolean scan_busy = FALSE;
+static guint scan_pulse_id = 0;
+
+static gboolean scan_progress_pulse(gpointer data) {
+    (void)data;
+    if (!scan_busy || !scan_progress) return G_SOURCE_REMOVE;
+    gtk_progress_bar_pulse(GTK_PROGRESS_BAR(scan_progress));
+    gtk_progress_bar_set_text(GTK_PROGRESS_BAR(scan_progress),
+                              "Scanning catalogue...");
+    return G_SOURCE_CONTINUE;
+}
+
+static void scan_worker(GTask *task, gpointer source,
+                        gpointer task_data, GCancellable *cancel) {
+    (void)source;
+    (void)cancel;
+    ScanJob *job = task_data;
+    const char *extra[] = { NULL };
+    job->rc = mxuti_catalogue_discover(
+        extra, 0, &job->result, job->error, sizeof(job->error));
+    g_task_return_boolean(task, job->rc == 0);
+}
+
+static void scan_apply_result(const mxuti_catalogue_result *r) {
+    gtk_list_store_clear(scan_store);
+
+    for (int i = 0; i < r->n_entries; i++) {
+        const mxuti_catalogue_entry *it = &r->entries[i];
+        GtkTreeIter iter;
+        gtk_list_store_append(scan_store, &iter);
+        gtk_list_store_set(scan_store, &iter,
+            0, it->name,
+            1, (it->n_sources > 0 ? it->sources[0] : it->doc_dir),
+            2, it->category,
+            3, it->formats,
+            4, it->version,
+            5, it->installed,
+            -1);
+    }
+
+    if (scan_category_filter) {
+        gchar *previous = gtk_combo_box_text_get_active_text(
+            GTK_COMBO_BOX_TEXT(scan_category_filter));
+        gtk_combo_box_text_remove_all(
+            GTK_COMBO_BOX_TEXT(scan_category_filter));
+        gtk_combo_box_text_append_text(
+            GTK_COMBO_BOX_TEXT(scan_category_filter), "All categories");
+
+        int active_index = 0;
+        int category_index = 0;
+
+        for (int i = 0; i < r->n_entries; i++) {
+            const char *category = r->entries[i].category;
+            if (!category[0]) continue;
+
+            int duplicate = 0;
+            for (int j = 0; j < i; j++) {
+                if (!strcmp(r->entries[j].category, category)) {
+                    duplicate = 1;
+                    break;
+                }
+            }
+            if (duplicate) continue;
+
+            gtk_combo_box_text_append_text(
+                GTK_COMBO_BOX_TEXT(scan_category_filter), category);
+            category_index++;
+            if (previous && !strcmp(previous, category))
+                active_index = category_index;
+        }
+
+        gtk_combo_box_set_active(
+            GTK_COMBO_BOX(scan_category_filter), active_index);
+        g_free(previous);
+
+        GtkTreeModel *model =
+            gtk_tree_view_get_model(GTK_TREE_VIEW(scan_tree));
+        if (GTK_IS_TREE_MODEL_FILTER(model))
+            gtk_tree_model_filter_refilter(GTK_TREE_MODEL_FILTER(model));
+    }
+
+    char msg[256];
+    snprintf(msg, sizeof(msg), "Discovered %d catalogue entries\n",
+             r->n_entries);
+    append_output(msg);
+
+    if (scan_count) {
+        snprintf(msg, sizeof(msg), "%d discovered items", r->n_entries);
+        gtk_label_set_text(GTK_LABEL(scan_count), msg);
+    }
+}
+
+static void scan_finished(GObject *source, GAsyncResult *result,
+                          gpointer data) {
+    (void)source;
+    (void)data;
+
+    GTask *task = G_TASK(result);
+    ScanJob *job = g_task_get_task_data(task);
+    GError *error = NULL;
+    gboolean ok = g_task_propagate_boolean(task, &error);
+
+    scan_busy = FALSE;
+    if (scan_pulse_id) {
+        g_source_remove(scan_pulse_id);
+        scan_pulse_id = 0;
+    }
+
+    if (scan_refresh_button)
+        gtk_widget_set_sensitive(scan_refresh_button, TRUE);
+
+    if (scan_progress) {
+        gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(scan_progress),
+                                      ok ? 1.0 : 0.0);
+        gtk_progress_bar_set_text(GTK_PROGRESS_BAR(scan_progress),
+                                  ok ? "Scan complete" : "Scan failed");
+    }
+
+    if (ok && job) {
+        scan_apply_result(&job->result);
+    } else {
+        append_output("Catalogue discovery failed: ");
+        if (job && job->error[0])
+            append_output(job->error);
+        else if (error)
+            append_output(error->message);
+        else
+            append_output("Unknown scanner error");
+        append_output("\n");
+    }
+
+    if (error) g_error_free(error);
+}
 
 static void on_scan_run(GtkButton *b, gpointer d) {
-    (void)b; (void)d;
-    const char *path = gtk_entry_get_text(GTK_ENTRY(scan_path_entry));
-    if (!*path) { append_output("error: scan path required\n"); return; }
+    (void)d;
 
-    mxuti_scan_result r;
-    char err[512];
-    if (mxuti_scan(path, &r, err, sizeof(err)) != 0) {
-        append_output("scan failed: ");
-        append_output(err);
-        append_output("\n");
+    if (scan_busy) {
+        append_output("Catalogue scan already running.\n");
+        return;
+    }
+    if (!scan_store) {
+        append_output("Catalogue view is not ready.\n");
         return;
     }
 
-    GtkListStore *store = GTK_LIST_STORE(gtk_tree_view_get_model(GTK_TREE_VIEW(scan_tree)));
-    gtk_list_store_clear(store);
+    scan_busy = TRUE;
+    if (b && GTK_IS_WIDGET(b))
+        scan_refresh_button = GTK_WIDGET(b);
+    if (scan_refresh_button)
+        gtk_widget_set_sensitive(scan_refresh_button, FALSE);
 
-    char log[512];
-    snprintf(log, sizeof(log), "scan: %d item(s) found under %s\n", r.n_items, path);
-    append_output(log);
-
-    for (int i = 0; i < r.n_items; i++) {
-        const mxuti_scan_item *it = &r.items[i];
-        const char *signed_s;
-        if (it->sig_status == 1) signed_s = "valid";
-        else if (it->sig_status == 2) signed_s = "invalid";
-        else if (it->has_signature) signed_s = "present";
-        else signed_s = "-";
-
-        GtkTreeIter iter;
-        gtk_list_store_append(store, &iter);
-        gtk_list_store_set(store, &iter,
-            0, it->kind,
-            1, it->name[0] ? it->name : it->path,
-            2, it->version[0] ? it->version : "-",
-            3, signed_s,
-            4, it->has_identity ? "yes" : "-",
-            5, it->has_trust_policy ? "yes" : "-",
-            6, it->has_robot_text ? "yes" : "-",
-            7, it->license[0] ? it->license : "-",
-            8, it->file_sha256[0] ? it->file_sha256 : "-",
-            -1);
+    if (scan_progress) {
+        gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(scan_progress), 0.0);
+        gtk_progress_bar_set_text(GTK_PROGRESS_BAR(scan_progress),
+                                  "Starting scan...");
     }
+
+    append_output("Starting catalogue discovery in background...\n");
+
+    ScanJob *job = g_new0(ScanJob, 1);
+    GTask *task = g_task_new(NULL, NULL, scan_finished, NULL);
+    g_task_set_task_data(task, job, g_free);
+    scan_pulse_id = g_timeout_add(100, scan_progress_pulse, NULL);
+    g_task_run_in_thread(task, scan_worker);
+    g_object_unref(task);
+}
+
+static gboolean startup_scan(gpointer data) {
+    (void)data;
+    on_scan_run(NULL, NULL);
+    return G_SOURCE_REMOVE;
+}
+
+static gboolean scan_category_visible(GtkTreeModel *model,
+                                      GtkTreeIter *iter,
+                                      gpointer data) {
+    (void)data;
+
+    if (!scan_category_filter) return TRUE;
+
+    gchar *selected = gtk_combo_box_text_get_active_text(
+        GTK_COMBO_BOX_TEXT(scan_category_filter));
+
+    if (!selected || !strcmp(selected, "All categories")) {
+        g_free(selected);
+        return TRUE;
+    }
+
+    gchar *category = NULL;
+    gtk_tree_model_get(model, iter, 2, &category, -1);
+
+    gboolean visible = category && !strcmp(category, selected);
+
+    g_free(category);
+    g_free(selected);
+    return visible;
+}
+
+static void on_category_filter_changed(GtkComboBox *combo, gpointer data) {
+    (void)combo;
+    (void)data;
+
+    if (!scan_tree) return;
+
+    GtkTreeModel *model =
+        gtk_tree_view_get_model(GTK_TREE_VIEW(scan_tree));
+
+    if (GTK_IS_TREE_MODEL_FILTER(model))
+        gtk_tree_model_filter_refilter(GTK_TREE_MODEL_FILTER(model));
 }
 
 static GtkWidget *build_scan_tab(void) {
     GtkWidget *vbox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+    GtkWidget *scan_status = gtk_label_new("Catalogue discovery");
+    gtk_label_set_xalign(GTK_LABEL(scan_status), 0.0);
+    gtk_box_pack_start(GTK_BOX(vbox), scan_status, FALSE, FALSE, 2);
+
+    scan_progress = gtk_progress_bar_new();
+    gtk_progress_bar_set_show_text(GTK_PROGRESS_BAR(scan_progress), TRUE);
+    gtk_progress_bar_set_text(GTK_PROGRESS_BAR(scan_progress), "Ready");
+    gtk_box_pack_start(GTK_BOX(vbox), scan_progress, FALSE, FALSE, 4);
+
+
     gtk_widget_set_margin_start(vbox, 12);
     gtk_widget_set_margin_end(vbox, 12);
     gtk_widget_set_margin_top(vbox, 12);
     gtk_widget_set_margin_bottom(vbox, 12);
 
-    GtkWidget *hbox = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
-    gtk_box_pack_start(GTK_BOX(vbox), hbox, FALSE, FALSE, 0);
+    GtkWidget *header = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
 
-    GtkWidget *lbl = gtk_label_new("Scan path:");
-    gtk_box_pack_start(GTK_BOX(hbox), lbl, FALSE, FALSE, 0);
+    GtkWidget *title = gtk_label_new("Discovered libraries and applications");
+    gtk_label_set_xalign(GTK_LABEL(title), 0.0);
+    gtk_box_pack_start(GTK_BOX(header), title, TRUE, TRUE, 0);
 
-    scan_path_entry = gtk_entry_new();
-    gtk_entry_set_placeholder_text(GTK_ENTRY(scan_path_entry), "directory, .deb or .json");
-    gtk_widget_set_hexpand(scan_path_entry, TRUE);
-    gtk_box_pack_start(GTK_BOX(hbox), scan_path_entry, TRUE, TRUE, 0);
+    scan_count = gtk_label_new("Discovering...");
+    gtk_box_pack_start(GTK_BOX(header), scan_count, FALSE, FALSE, 0);
 
-    GtkWidget *browse = gtk_button_new_with_label("Browse...");
-    gtk_box_pack_start(GTK_BOX(hbox), browse, FALSE, FALSE, 0);
-    g_object_set_data(G_OBJECT(browse), "entry", scan_path_entry);
-    g_object_set_data(G_OBJECT(browse), "folder", GINT_TO_POINTER(1));
-    g_signal_connect(browse, "clicked", G_CALLBACK(on_browse), NULL);
+    GtkWidget *refresh = gtk_button_new_with_label("Refresh catalogue");
+    g_signal_connect(refresh, "clicked", G_CALLBACK(on_scan_run), NULL);
+    gtk_box_pack_start(GTK_BOX(header), refresh, FALSE, FALSE, 0);
 
-    GtkWidget *scan_btn = gtk_button_new_with_label("Scan");
-    apply_class(scan_btn, "action");
-    gtk_box_pack_start(GTK_BOX(hbox), scan_btn, FALSE, FALSE, 0);
-    g_signal_connect(scan_btn, "clicked", G_CALLBACK(on_scan_run), NULL);
+    gtk_box_pack_start(GTK_BOX(vbox), header, FALSE, FALSE, 0);
 
-    GtkListStore *store = gtk_list_store_new(9,
-        G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING,
+    GtkWidget *filter_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    GtkWidget *filter_label = gtk_label_new("Show category:");
+    gtk_box_pack_start(GTK_BOX(filter_row), filter_label, FALSE, FALSE, 0);
+
+    scan_category_filter = gtk_combo_box_text_new();
+
+    gtk_combo_box_text_append_text(
+        GTK_COMBO_BOX_TEXT(scan_category_filter), "All categories");
+    gtk_combo_box_set_active(GTK_COMBO_BOX(scan_category_filter), 0);
+
+    g_signal_connect(scan_category_filter, "changed",
+                     G_CALLBACK(on_category_filter_changed), NULL);
+
+    gtk_box_pack_start(GTK_BOX(filter_row), scan_category_filter,
+                       FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(vbox), filter_row, FALSE, FALSE, 0);
+
+    GtkListStore *store = gtk_list_store_new(6, 
         G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING,
-        G_TYPE_STRING, G_TYPE_STRING);
+        G_TYPE_STRING, G_TYPE_STRING, G_TYPE_STRING);
 
-    scan_tree = gtk_tree_view_new_with_model(GTK_TREE_MODEL(store));
-    g_object_unref(store);
+    scan_store = store;
 
-    const char *cols[] = {"Kind","Name","Version","Signed","ID","Trust","Robot","License","Digest"};
-    for (int i = 0; i < 9; i++) {
-        GtkCellRenderer *r = gtk_cell_renderer_text_new();
-        GtkTreeViewColumn *c = gtk_tree_view_column_new_with_attributes(
-            cols[i], r, "text", i, NULL);
-        gtk_tree_view_column_set_resizable(c, TRUE);
-        gtk_tree_view_append_column(GTK_TREE_VIEW(scan_tree), c);
+    GtkTreeModel *filtered = gtk_tree_model_filter_new(
+        GTK_TREE_MODEL(scan_store), NULL);
+
+    gtk_tree_model_filter_set_visible_func(
+        GTK_TREE_MODEL_FILTER(filtered),
+        scan_category_visible, NULL, NULL);
+
+    scan_tree = gtk_tree_view_new_with_model(filtered);
+    g_object_unref(filtered);
+
+    const char *cols[] = {
+        "Name", "Source", "Category", "Formats", "Version", "Installed"
+    };
+    for (int i = 0; i < 6; i++) {
+        GtkCellRenderer *renderer = gtk_cell_renderer_text_new();
+        GtkTreeViewColumn *column =
+            gtk_tree_view_column_new_with_attributes(cols[i], renderer,
+                                                      "text", i, NULL);
+        gtk_tree_view_column_set_resizable(column, TRUE);
+        gtk_tree_view_append_column(GTK_TREE_VIEW(scan_tree), column);
     }
 
     GtkWidget *scroll = gtk_scrolled_window_new(NULL, NULL);
-    gtk_widget_set_size_request(scroll, -1, 260);
     gtk_container_add(GTK_CONTAINER(scroll), scan_tree);
     gtk_box_pack_start(GTK_BOX(vbox), scroll, TRUE, TRUE, 0);
 
@@ -558,6 +768,274 @@ static void on_theme_changed(GtkComboBox *cb, gpointer d) {
     }
 }
 
+
+/* ---- Library Creation Studio ---- */
+typedef struct {
+    char *spec_path;
+    char *outdir;
+    char *sign_key;
+    int do_build;
+    char error[512];
+} StudioJob;
+
+static GtkWidget *studio_spec_view;
+static GtkWidget *studio_spec_path;
+static GtkWidget *studio_outdir;
+static GtkWidget *studio_sign_key;
+static GtkWidget *studio_build_check;
+static GtkWidget *studio_progress;
+static GtkWidget *studio_generate_button;
+static guint studio_pulse_id;
+
+static char *studio_read_spec(void) {
+    GtkTextBuffer *buffer =
+        gtk_text_view_get_buffer(GTK_TEXT_VIEW(studio_spec_view));
+    GtkTextIter begin, end;
+    gtk_text_buffer_get_bounds(buffer, &begin, &end);
+    return gtk_text_buffer_get_text(buffer, &begin, &end, FALSE);
+}
+
+static gboolean studio_save_spec(void) {
+    const char *path =
+        gtk_entry_get_text(GTK_ENTRY(studio_spec_path));
+    char *contents = studio_read_spec();
+    GError *error = NULL;
+
+    gboolean ok = *path &&
+        g_file_set_contents(path, contents, -1, &error);
+
+    if (ok) {
+        append_output("Library specification saved: ");
+        append_output(path);
+        append_output("\n");
+    } else {
+        append_output("Could not save library specification: ");
+        append_output(error ? error->message : "invalid path");
+        append_output("\n");
+    }
+
+    if (error) g_error_free(error);
+    g_free(contents);
+    return ok;
+}
+
+static void studio_job_free(gpointer data) {
+    StudioJob *job = data;
+    if (!job) return;
+    g_free(job->spec_path);
+    g_free(job->outdir);
+    g_free(job->sign_key);
+    g_free(job);
+}
+
+static void studio_worker(GTask *task, gpointer source,
+                          gpointer task_data, GCancellable *cancel) {
+    (void)source;
+    (void)cancel;
+
+    StudioJob *job = task_data;
+    mxuti_gen_opts opts = {
+        .do_build = job->do_build,
+        .sign_key = job->sign_key && *job->sign_key
+                    ? job->sign_key : NULL
+    };
+
+    int result = mxuti_generate_library(
+        job->spec_path, job->outdir, &opts,
+        job->error, sizeof(job->error));
+
+    g_task_return_int(task, result);
+}
+
+static gboolean studio_pulse(void *data) {
+    (void)data;
+    if (studio_progress)
+        gtk_progress_bar_pulse(GTK_PROGRESS_BAR(studio_progress));
+    return G_SOURCE_CONTINUE;
+}
+
+static void studio_finished(GObject *source, GAsyncResult *result,
+                            gpointer data) {
+    (void)source;
+    (void)data;
+
+    GTask *task = G_TASK(result);
+    StudioJob *job = g_task_get_task_data(task);
+    GError *error = NULL;
+    int status = g_task_propagate_int(task, &error);
+
+    if (studio_pulse_id) {
+        g_source_remove(studio_pulse_id);
+        studio_pulse_id = 0;
+    }
+
+    gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(studio_progress), 0.0);
+    gtk_progress_bar_set_text(GTK_PROGRESS_BAR(studio_progress),
+                              status == 0 ? "Generation complete" :
+                                            "Generation failed");
+    gtk_widget_set_sensitive(studio_generate_button, TRUE);
+
+    if (status == 0) {
+        append_output("Library generation completed.\nOutput: ");
+        append_output(job->outdir);
+        append_output("\n");
+    } else {
+        append_output("Library generation failed: ");
+        append_output(error ? error->message :
+                      (job->error[0] ? job->error : "generator error"));
+        append_output("\n");
+    }
+
+    if (error) g_error_free(error);
+    g_object_unref(task);
+}
+
+static void studio_save_clicked(GtkButton *button, gpointer data) {
+    (void)button;
+    (void)data;
+    studio_save_spec();
+}
+
+static void studio_generate_clicked(GtkButton *button, gpointer data) {
+    (void)button;
+    (void)data;
+
+    if (!studio_save_spec()) return;
+
+    const char *spec =
+        gtk_entry_get_text(GTK_ENTRY(studio_spec_path));
+    const char *out =
+        gtk_entry_get_text(GTK_ENTRY(studio_outdir));
+    const char *key =
+        gtk_entry_get_text(GTK_ENTRY(studio_sign_key));
+
+    if (!*spec || !*out) {
+        append_output("Generation requires a specification path and output directory.\n");
+        return;
+    }
+
+    StudioJob *job = g_new0(StudioJob, 1);
+    job->spec_path = g_strdup(spec);
+    job->outdir = g_strdup(out);
+    job->sign_key = g_strdup(key);
+    job->do_build = gtk_toggle_button_get_active(
+        GTK_TOGGLE_BUTTON(studio_build_check));
+
+    gtk_widget_set_sensitive(studio_generate_button, FALSE);
+    gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(studio_progress), 0.0);
+    gtk_progress_bar_set_text(GTK_PROGRESS_BAR(studio_progress),
+                              "Generating library...");
+    studio_pulse_id = g_timeout_add(100, studio_pulse, NULL);
+
+    append_output("Starting library generation...\n");
+    GTask *task = g_task_new(NULL, NULL, studio_finished, NULL);
+    g_task_set_task_data(task, job, studio_job_free);
+    g_task_run_in_thread(task, studio_worker);
+}
+
+static GtkWidget *build_library_studio_tab(void) {
+    GtkWidget *outer = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+    gtk_widget_set_margin_start(outer, 16);
+    gtk_widget_set_margin_end(outer, 16);
+    gtk_widget_set_margin_top(outer, 14);
+    gtk_widget_set_margin_bottom(outer, 14);
+
+    GtkWidget *title = gtk_label_new(NULL);
+    gtk_label_set_markup(GTK_LABEL(title),
+        "<span size='xx-large' weight='bold'>Library Creation Studio</span>");
+    gtk_label_set_xalign(GTK_LABEL(title), 0.0);
+    gtk_box_pack_start(GTK_BOX(outer), title, FALSE, FALSE, 0);
+
+    GtkWidget *description = gtk_label_new(
+        "Create a library from an mxuti.library-spec.v1 document. "
+        "The existing MXUTI generator remains the production engine.");
+    gtk_label_set_xalign(GTK_LABEL(description), 0.0);
+    gtk_label_set_line_wrap(GTK_LABEL(description), TRUE);
+    gtk_box_pack_start(GTK_BOX(outer), description, FALSE, FALSE, 0);
+
+    GtkWidget *path_grid = gtk_grid_new();
+    gtk_grid_set_row_spacing(GTK_GRID(path_grid), 6);
+    gtk_grid_set_column_spacing(GTK_GRID(path_grid), 8);
+
+    GtkWidget *spec_label = gtk_label_new("Specification file:");
+    gtk_label_set_xalign(GTK_LABEL(spec_label), 0.0);
+    studio_spec_path = gtk_entry_new();
+    gtk_entry_set_text(GTK_ENTRY(studio_spec_path), "./library-spec.json");
+    gtk_widget_set_hexpand(studio_spec_path, TRUE);
+    gtk_grid_attach(GTK_GRID(path_grid), spec_label, 0, 0, 1, 1);
+    gtk_grid_attach(GTK_GRID(path_grid), studio_spec_path, 1, 0, 1, 1);
+
+    GtkWidget *out_label = gtk_label_new("Output directory:");
+    gtk_label_set_xalign(GTK_LABEL(out_label), 0.0);
+    studio_outdir = gtk_entry_new();
+    gtk_entry_set_text(GTK_ENTRY(studio_outdir), "./library-output");
+    gtk_grid_attach(GTK_GRID(path_grid), out_label, 0, 1, 1, 1);
+    gtk_grid_attach(GTK_GRID(path_grid), studio_outdir, 1, 1, 1, 1);
+
+    GtkWidget *key_label = gtk_label_new("Signing key (optional):");
+    gtk_label_set_xalign(GTK_LABEL(key_label), 0.0);
+    studio_sign_key = gtk_entry_new();
+    gtk_entry_set_placeholder_text(GTK_ENTRY(studio_sign_key),
+                                   "Private PEM key path");
+    gtk_grid_attach(GTK_GRID(path_grid), key_label, 0, 2, 1, 1);
+    gtk_grid_attach(GTK_GRID(path_grid), studio_sign_key, 1, 2, 1, 1);
+
+    gtk_box_pack_start(GTK_BOX(outer), path_grid, FALSE, FALSE, 4);
+
+    GtkWidget *editor_label = gtk_label_new("Library specification JSON");
+    gtk_label_set_xalign(GTK_LABEL(editor_label), 0.0);
+    gtk_box_pack_start(GTK_BOX(outer), editor_label, FALSE, FALSE, 0);
+
+    GtkWidget *editor_scroll = gtk_scrolled_window_new(NULL, NULL);
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(editor_scroll),
+                                   GTK_POLICY_AUTOMATIC,
+                                   GTK_POLICY_AUTOMATIC);
+    gtk_widget_set_vexpand(editor_scroll, TRUE);
+
+    studio_spec_view = gtk_text_view_new();
+    gtk_text_view_set_monospace(GTK_TEXT_VIEW(studio_spec_view), TRUE);
+    gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(studio_spec_view),
+                                GTK_WRAP_NONE);
+    gtk_text_view_set_left_margin(GTK_TEXT_VIEW(studio_spec_view), 8);
+    gtk_text_view_set_top_margin(GTK_TEXT_VIEW(studio_spec_view), 8);
+    gtk_container_add(GTK_CONTAINER(editor_scroll), studio_spec_view);
+    gtk_box_pack_start(GTK_BOX(outer), editor_scroll, TRUE, TRUE, 0);
+
+    GtkWidget *hint = gtk_label_new(
+        "Enter a complete valid mxuti.library-spec.v1 document. "
+        "The generator validates the specification.");
+    gtk_label_set_xalign(GTK_LABEL(hint), 0.0);
+    gtk_label_set_line_wrap(GTK_LABEL(hint), TRUE);
+    gtk_box_pack_start(GTK_BOX(outer), hint, FALSE, FALSE, 0);
+
+    studio_build_check = gtk_check_button_new_with_label(
+        "Build generated library after generation");
+    gtk_box_pack_start(GTK_BOX(outer), studio_build_check, FALSE, FALSE, 0);
+
+    studio_progress = gtk_progress_bar_new();
+    gtk_progress_bar_set_show_text(GTK_PROGRESS_BAR(studio_progress), TRUE);
+    gtk_progress_bar_set_text(GTK_PROGRESS_BAR(studio_progress), "Ready");
+    gtk_box_pack_start(GTK_BOX(outer), studio_progress, FALSE, FALSE, 0);
+
+    GtkWidget *actions = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    GtkWidget *save = gtk_button_new_with_label("Save Specification");
+    studio_generate_button = gtk_button_new_with_label("Generate Library");
+    apply_class(save, "action");
+    apply_class(studio_generate_button, "primary");
+
+    g_signal_connect(save, "clicked",
+                     G_CALLBACK(studio_save_clicked), NULL);
+    g_signal_connect(studio_generate_button, "clicked",
+                     G_CALLBACK(studio_generate_clicked), NULL);
+
+    gtk_box_pack_start(GTK_BOX(actions), save, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(actions), studio_generate_button,
+                       FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(outer), actions, FALSE, FALSE, 0);
+
+    return outer;
+}
+
 /* ---- About tab ---- */
 static void on_about_refresh(GtkButton *b, gpointer d) {
     (void)d;
@@ -667,7 +1145,7 @@ int main(int argc, char **argv) {
     GtkWidget *win = gtk_window_new(GTK_WINDOW_TOPLEVEL);
     gtk_window_set_title(GTK_WINDOW(win), "MXUTI — MayuuniX Universal Trust Infrastructure");
     gtk_window_set_default_size(GTK_WINDOW(win), 1000, 700);
-    g_signal_connect(win, "destroy", G_CALLBACK(on_delete), NULL);
+    g_signal_connect(win, "delete-event", G_CALLBACK(on_delete), NULL);
 
     GtkWidget *vbox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     gtk_container_add(GTK_CONTAINER(win), vbox);
@@ -688,23 +1166,37 @@ int main(int argc, char **argv) {
     gtk_box_pack_start(GTK_BOX(topbar), combo, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(vbox), topbar, FALSE, FALSE, 0);
 
-    GtkWidget *notebook = gtk_notebook_new();
-    gtk_box_pack_start(GTK_BOX(vbox), notebook, TRUE, TRUE, 0);
+    GtkWidget *content = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+    gtk_box_pack_start(GTK_BOX(vbox), content, TRUE, TRUE, 0);
 
-    gtk_notebook_append_page(GTK_NOTEBOOK(notebook), build_overview_tab(),
-        gtk_label_new("Overview"));
-    gtk_notebook_append_page(GTK_NOTEBOOK(notebook), build_library_tab(),
-        gtk_label_new("Library Factory"));
-    gtk_notebook_append_page(GTK_NOTEBOOK(notebook), build_sign_tab(),
-        gtk_label_new("Sign / Verify"));
-    gtk_notebook_append_page(GTK_NOTEBOOK(notebook), build_package_tab(),
-        gtk_label_new("Package"));
-    gtk_notebook_append_page(GTK_NOTEBOOK(notebook), build_scan_tab(),
-        gtk_label_new("Scan"));
-    gtk_notebook_append_page(GTK_NOTEBOOK(notebook), build_extract_tab(),
-        gtk_label_new("Extract Lib"));
-    gtk_notebook_append_page(GTK_NOTEBOOK(notebook), build_about_tab(),
-        gtk_label_new("About"));
+    GtkWidget *stack = gtk_stack_new();
+    gtk_stack_set_transition_type(GTK_STACK(stack), GTK_STACK_TRANSITION_TYPE_CROSSFADE);
+    gtk_stack_set_transition_duration(GTK_STACK(stack), 120);
+    gtk_widget_set_hexpand(stack, TRUE);
+    gtk_widget_set_vexpand(stack, TRUE);
+
+    GtkWidget *sidebar = gtk_stack_sidebar_new();
+    gtk_stack_sidebar_set_stack(GTK_STACK_SIDEBAR(sidebar), GTK_STACK(stack));
+    gtk_widget_set_size_request(sidebar, 190, -1);
+    gtk_box_pack_start(GTK_BOX(content), sidebar, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(content), stack, TRUE, TRUE, 0);
+
+    gtk_stack_add_titled(GTK_STACK(stack), build_overview_tab(),
+        "overview", "Overview");
+    gtk_stack_add_titled(GTK_STACK(stack), build_scan_tab(),
+        "discovery", "Discovery");
+    gtk_stack_add_titled(GTK_STACK(stack), build_library_studio_tab(),
+        "library-studio", "Library Creation Studio");
+    gtk_stack_add_titled(GTK_STACK(stack), build_library_tab(),
+        "library", "Library Factory");
+    gtk_stack_add_titled(GTK_STACK(stack), build_sign_tab(),
+        "identity", "Keys & Signing");
+    gtk_stack_add_titled(GTK_STACK(stack), build_package_tab(),
+        "package", "Package Factory");
+    gtk_stack_add_titled(GTK_STACK(stack), build_extract_tab(),
+        "extract", "Library Extraction");
+    gtk_stack_add_titled(GTK_STACK(stack), build_about_tab(),
+        "about", "About MXUTI");
 
     GtkWidget *sep = gtk_separator_new(GTK_ORIENTATION_HORIZONTAL);
     gtk_box_pack_start(GTK_BOX(vbox), sep, FALSE, FALSE, 0);
@@ -726,6 +1218,7 @@ int main(int argc, char **argv) {
 
     g_printerr("mxuti-gui: showing window\n");
     gtk_widget_show_all(win);
+    g_idle_add(startup_scan, NULL);
     g_printerr("mxuti-gui: entering gtk_main\n");
     gtk_main();
     g_printerr("mxuti-gui: gtk_main returned\n");

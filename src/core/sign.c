@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MXFDL-1.0 */
 #define _POSIX_C_SOURCE 200809L
 #include "mxuti/sign.h"
 #include "mxuti/sha256.h"
@@ -10,6 +11,16 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+/* TMPDIR-aware mkstemp template helper.
+ * Uses $TMPDIR if set, falls back to /tmp.
+ * This prevents failures when /tmp is full (RAM-backed, small). */
+static void mxuti_tmp_template(char *out, size_t outsz, const char *prefix) {
+    const char *base = getenv("TMPDIR");
+    if (!base || !*base) base = "/tmp";
+    snprintf(out, outsz, "%s/%s-XXXXXX", base, prefix);
+}
+
 
 static int run_cmd(char *const argv[], char *err, size_t errlen) {
     pid_t pid = fork();
@@ -92,8 +103,8 @@ int mxuti_sign_canonical(const uint8_t *canon, size_t canon_len,
                          const char *key_path,
                          uint8_t **sig_out, size_t *sig_len,
                          char *err, size_t errlen) {
-    char canon_tmpl[] = "/tmp/mxuti-canon-XXXXXX";
-    char sig_tmpl[]   = "/tmp/mxuti-sig-XXXXXX";
+    char canon_tmpl[512]; mxuti_tmp_template(canon_tmpl, sizeof(canon_tmpl), "mxuti-canon");
+    char sig_tmpl[512];   mxuti_tmp_template(sig_tmpl, sizeof(sig_tmpl), "mxuti-sig");
     int fd;
 
     fd = mkstemp(canon_tmpl);
@@ -136,8 +147,8 @@ int mxuti_verify_canonical(const uint8_t *canon, size_t canon_len,
                            const char *pubkey_path,
                            const uint8_t *sig, size_t sig_len,
                            char *err, size_t errlen) {
-    char canon_tmpl[] = "/tmp/mxuti-canon-XXXXXX";
-    char sig_tmpl[]   = "/tmp/mxuti-sig-XXXXXX";
+    char canon_tmpl[512]; mxuti_tmp_template(canon_tmpl, sizeof(canon_tmpl), "mxuti-canon");
+    char sig_tmpl[512];   mxuti_tmp_template(sig_tmpl, sizeof(sig_tmpl), "mxuti-sig");
     int fd, rc;
 
     fd = mkstemp(canon_tmpl);

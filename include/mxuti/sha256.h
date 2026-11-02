@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MXFDL-1.0 */
 #ifndef MXUTI_SHA256_H
 #define MXUTI_SHA256_H
 #include <stddef.h>

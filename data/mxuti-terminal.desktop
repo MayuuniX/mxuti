@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=MXUTI Terminal
+Comment=Command-line interface to MXUTI
+Exec=bash -c '"$HOME/.local/bin/mxuti"; echo; read -p "Press Enter to close"'
+Icon=utilities-terminal
+Terminal=true
+Categories=Development;

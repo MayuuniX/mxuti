@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MXFDL-1.0 */
 #include "mxuti/util.h"
 #include <stdio.h>
 #include <stdlib.h>

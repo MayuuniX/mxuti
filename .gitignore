@@ -1,11 +1,28 @@
+# Build artifacts
 build/
+dist/
+
+# Compiled objects
 *.o
 *.a
 *.so
-*.sig
-keys/
-demo/
-keys/
-demo/
-keys/
-build/
+*.so.*
+*.deb
+
+# Editor / temp backups
+*.bak
+*.bak.*
+*.before-*
+*~
+*.orig
+*.rej
+
+# Embedded foreign version control
+.hg/
+.mvcs/
+
+# Local session data
+sessions/
+harvest/
+logs/
+offload/

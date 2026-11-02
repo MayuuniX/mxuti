@@ -4,12 +4,12 @@ LDFLAGS ?=
 
 BUILD := build
 
-CORE := src/core/sha256.c src/core/jcs.c src/core/util.c src/core/sign.c \
+CORE := src/core/sha256.c src/core/jcs.c src/core/util.c src/core/knowledge.c src/core/sign.c \
         src/core/trust.c src/core/generator.c src/core/packager.c \
         src/core/scanner.c src/core/libextract.c
 CLI  := src/cli/mxuti.c
 
-.PHONY: all test test-sign test-trust test-generate test-package gui gui-check clean
+.PHONY: all test test-sign test-trust test-generate test-package gui gui-check clean install uninstall deb
 
 all: $(BUILD)/mxuti
 
@@ -63,3 +63,36 @@ $(BUILD)/mxuti-gui: src/gui/main.c $(CORE)
 
 clean:
 	rm -rf $(BUILD)
+
+# --- install / uninstall / deb ---
+PREFIX ?= $(HOME)/.local
+DESTDIR ?=
+VERSION := 0.1.0
+ARCH := $(shell dpkg-architecture -qDEB_HOST_ARCH 2>/dev/null || echo amd64)
+
+install: all gui
+	install -d $(DESTDIR)$(PREFIX)/bin
+	install -d $(DESTDIR)$(PREFIX)/share/applications
+	install -d $(DESTDIR)$(PREFIX)/share/icons/hicolor/scalable/apps
+	install -d $(DESTDIR)$(PREFIX)/share/doc/mxuti
+	install -m 755 $(BUILD)/mxuti     $(DESTDIR)$(PREFIX)/bin/mxuti
+	install -m 755 $(BUILD)/mxuti-gui $(DESTDIR)$(PREFIX)/bin/mxuti-gui
+	install -m 644 data/mxuti.desktop           $(DESTDIR)$(PREFIX)/share/applications/
+	install -m 644 data/mxuti-terminal.desktop  $(DESTDIR)$(PREFIX)/share/applications/
+	install -m 644 data/mxuti.svg               $(DESTDIR)$(PREFIX)/share/icons/hicolor/scalable/apps/
+	install -m 644 README.md ECOSYSTEM.md       $(DESTDIR)$(PREFIX)/share/doc/mxuti/
+	install -m 644 docs/LICENSE                 $(DESTDIR)$(PREFIX)/share/doc/mxuti/LICENSE
+	install -m 644 docs/copyright               $(DESTDIR)$(PREFIX)/share/doc/mxuti/copyright
+	@echo "Installed to $(DESTDIR)$(PREFIX)"
+
+uninstall:
+	rm -f $(DESTDIR)$(PREFIX)/bin/mxuti
+	rm -f $(DESTDIR)$(PREFIX)/bin/mxuti-gui
+	rm -f $(DESTDIR)$(PREFIX)/share/applications/mxuti.desktop
+	rm -f $(DESTDIR)$(PREFIX)/share/applications/mxuti-terminal.desktop
+	rm -f $(DESTDIR)$(PREFIX)/share/icons/hicolor/scalable/apps/mxuti.svg
+	rm -rf $(DESTDIR)$(PREFIX)/share/doc/mxuti
+	@echo "Uninstalled from $(DESTDIR)$(PREFIX)"
+
+deb: all gui
+	@bash scripts/build-deb.sh

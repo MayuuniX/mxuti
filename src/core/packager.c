@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MXFDL-1.0 */
 #define _POSIX_C_SOURCE 200809L
 #include "mxuti/packager.h"
 #include "mxuti/jcs.h"
@@ -15,6 +16,14 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+
+/* TMPDIR-aware mkdtemp template helper. */
+static void mxuti_tmp_template_d(char *out, size_t outsz, const char *prefix) {
+    const char *base = getenv("TMPDIR");
+    if (!base || !*base) base = "/tmp";
+    snprintf(out, outsz, "%s/%s-XXXXXX", base, prefix);
+}
+
 
 typedef struct { char *p; size_t len, cap; } sbuf;
 
@@ -276,7 +285,7 @@ int mxuti_package_deb(const char *manifest_path,
     mxuti_json *root = NULL;
     pkgstate_t s;
     char man_dir[4096];
-    char staging_root[] = "/tmp/mxuti-pkg-XXXXXX";
+    char staging_root[512]; mxuti_tmp_template_d(staging_root, sizeof(staging_root), "mxuti-pkg");
     char runtime_stage[4096], dev_stage[4096];
     char rt_deb[4096], dv_deb[4096];
     char outdir_buf[4096];

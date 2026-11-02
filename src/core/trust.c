@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MXFDL-1.0 */
 #include "mxuti/trust.h"
 #include "mxuti/jcs.h"
 #include "mxuti/util.h"

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=MXUTI
+GenericName=Trust Infrastructure
+Comment=Manufacture, sign, package and catalogue MayuuniX libraries
+Exec=bash -c 'exec "$HOME/.local/bin/mxuti-gui"'
+Icon=mxuti
+Terminal=false
+Categories=Development;Utility;
+Keywords=mxuti;mayuunix;trust;library;deb;gui;sign;
+StartupNotify=true

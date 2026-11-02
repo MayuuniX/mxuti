@@ -1,0 +1,10 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: mxuti
+Source: https://codeberg.org/Mayuujay/Mayuunix
+
+Files: *
+Copyright: 2026 Mayuuej (Mayuu) <mayuujay@gmail.com>
+License: MayuuniX-Open-Licence-2.0
+ South Africa governing law. Must stay open source.
+ No telemetry. No military. No Big Tech (>$10B revenue).
+ Attribution required. Full text in /usr/share/doc/mxuti/LICENSE.

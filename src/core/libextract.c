@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MXFDL-1.0 */
 #define _POSIX_C_SOURCE 200809L
 #include "mxuti/libextract.h"
 #include "mxuti/jcs.h"
@@ -64,7 +65,12 @@ static int ends_with(const char *s, const char *suf) {
 #define MAX_NAME 256
 
 typedef struct { char paths[MAX_FILES][MAX_PATH]; int n; } filelist_t;
-typedef struct { char names[MAX_FUNCS][MAX_NAME]; int n; } funclist_t;
+#define MAX_DECL 4096
+typedef struct {
+    char names[MAX_FUNCS][MAX_NAME];
+    char declarations[MAX_FUNCS][MAX_DECL];
+    int n;
+} funclist_t;
 
 typedef struct { filelist_t *fl; const char *suffix; } walk_ctx;
 static int collect_cb(const char *path, void *u) {
@@ -82,39 +88,64 @@ static int funclist_has(const funclist_t *f, const char *name) {
     return 0;
 }
 
-static int parse_decl_line(const char *line, char *out, size_t outlen) {
+static int parse_decl_line(const char *line,
+                           char *out, size_t outlen,
+                           char *decl, size_t decllen) {
     const char *p = line;
+
     while (*p && isspace((unsigned char)*p)) p++;
-    if (!*p || *p == '#' || *p == '/' || *p == '*' || *p == '}' || *p == '{') return 0;
-    if (!strncmp(p, "typedef", 7) && (p[7] == ' ' || p[7] == '\t')) return 0;
-    if (!strncmp(p, "static", 6)  && (p[6] == ' ' || p[6] == '\t')) return 0;
-    if (!strncmp(p, "inline", 6)  && (p[6] == ' ' || p[6] == '\t')) return 0;
+    if (!*p || *p == '#' || *p == '/' || *p == '*' ||
+        *p == '}' || *p == '{') return 0;
+
+    if (!strncmp(p, "typedef", 7) &&
+        (p[7] == ' ' || p[7] == '\t')) return 0;
+    if (!strncmp(p, "static", 6) &&
+        (p[6] == ' ' || p[6] == '\t')) return 0;
+    if (!strncmp(p, "inline", 6) &&
+        (p[6] == ' ' || p[6] == '\t')) return 0;
     if (!strncmp(p, "extern \"C\"", 9)) return 0;
 
     const char *lp = strchr(p, '(');
     if (!lp) return 0;
+
     const char *q = lp - 1;
     while (q > p && isspace((unsigned char)*q)) q--;
+
     if (!isalpha((unsigned char)*q) && *q != '_') return 0;
+
     const char *name_end = q + 1;
     while (q > p && (isalnum((unsigned char)*q) || *q == '_')) q--;
+
     const char *name_start = q + 1;
     size_t nlen = (size_t)(name_end - name_start);
+
     if (nlen == 0 || nlen >= outlen) return 0;
-    if (!isalpha((unsigned char)name_start[0]) && name_start[0] != '_') return 0;
+    if (!isalpha((unsigned char)name_start[0]) &&
+        name_start[0] != '_') return 0;
 
     int depth = 1;
     const char *r = lp + 1;
+
     while (*r && depth > 0) {
         if (*r == '(') depth++;
         else if (*r == ')') depth--;
         r++;
     }
+
     if (depth != 0) return 0;
+
     while (*r && isspace((unsigned char)*r)) r++;
     if (*r != ';') return 0;
 
-    memcpy(out, name_start, nlen); out[nlen] = 0;
+    size_t dlen = (size_t)(r + 1 - p);
+    if (dlen >= decllen) return 0;
+
+    memcpy(out, name_start, nlen);
+    out[nlen] = 0;
+
+    memcpy(decl, p, dlen);
+    decl[dlen] = 0;
+
     return 1;
 }
 
@@ -122,22 +153,65 @@ static void parse_header_file(const char *path, funclist_t *fns) {
     size_t len = 0;
     char *data = read_file(path, &len);
     if (!data) return;
+
     char *saveptr = NULL;
     char *line = strtok_r(data, "\n", &saveptr);
+
     while (line && fns->n < MAX_FUNCS) {
         char name[MAX_NAME];
-        if (parse_decl_line(line, name, sizeof(name)) && !funclist_has(fns, name)) {
+        char declaration[MAX_DECL];
+
+        if (parse_decl_line(line, name, sizeof(name),
+                            declaration, sizeof(declaration)) &&
+            !funclist_has(fns, name)) {
+
             path_copy(fns->names[fns->n], MAX_NAME, name);
+            path_copy(fns->declarations[fns->n],
+                      MAX_DECL, declaration);
             fns->n++;
         }
+
         line = strtok_r(NULL, "\n", &saveptr);
     }
+
     free(data);
 }
 
 static void path_basename(const char *path, char *out, size_t outlen) {
     const char *slash = strrchr(path, '/');
     path_copy(out, outlen, slash ? slash + 1 : path);
+}
+
+static int source_relative_path(const char *root, const char *full,
+                                char *out, size_t outlen) {
+    size_t n = strlen(root);
+
+    while (n > 1 && root[n - 1] == '/') n--;
+
+    if (n == 1 && root[0] == '/') {
+        if (full[0] != '/') return -1;
+        full++;
+    } else {
+        if (strncmp(root, full, n) != 0 || full[n] != '/') return -1;
+        full += n + 1;
+    }
+
+    while (*full == '/') full++;
+
+    if (!*full || strlen(full) >= outlen) return -1;
+    path_copy(out, outlen, full);
+    return 0;
+}
+
+static int make_parent_dirs(const char *path) {
+    char parent[8192];
+    path_copy(parent, sizeof(parent), path);
+
+    char *slash = strrchr(parent, '/');
+    if (!slash) return 0;
+
+    *slash = 0;
+    return mxuti_mkdir_p(parent);
 }
 
 static int copy_file(const char *src, const char *dst) {
@@ -247,7 +321,8 @@ int mxuti_libextract(const char *src_dir, const char *out_dir,
         } else {
             sb_printf(&h, "/* %d public functions exported */\n\n", fns->n);
             for (int i = 0; i < fns->n; i++) {
-                sb_printf(&h, "/* see original header for %s(...) */\n", fns->names[i]);
+                sb_puts(&h, fns->declarations[i]);
+                sb_puts(&h, "\n");
             }
         }
         sb_puts(&h, "\n#ifdef __cplusplus\n}\n#endif\n#endif\n");
@@ -259,13 +334,64 @@ int mxuti_libextract(const char *src_dir, const char *out_dir,
     {
         sbuf objs = {0};
         for (int i = 0; i < sources->n; i++) {
-            char base[256];
-            path_basename(sources->paths[i], base, sizeof(base));
-            snprintf(p, sizeof(p), "%s/src/%s", out_dir, base);
-            if (copy_file(sources->paths[i], p) != 0) { free(objs.p); snprintf(err, errlen, "copy src: %s", strerror(errno)); goto done; }
-            char objname[260];
-            snprintf(objname, sizeof(objname), "%.*s.o", (int)(strlen(base) - 2), base);
-            sb_printf(&objs, " build/%s", objname);
+            char rel[MAX_PATH];
+
+            if (source_relative_path(src_dir, sources->paths[i],
+                                     rel, sizeof(rel)) != 0) {
+                free(objs.p);
+                snprintf(err, errlen, "invalid source path: %s",
+                         sources->paths[i]);
+                goto done;
+            }
+
+            int pn = snprintf(p, sizeof(p), "%s/src/%s", out_dir, rel);
+            if (pn < 0 || (size_t)pn >= sizeof(p) ||
+                make_parent_dirs(p) != 0) {
+                free(objs.p);
+                snprintf(err, errlen, "create source directory: %s", rel);
+                goto done;
+            }
+
+            if (copy_file(sources->paths[i], p) != 0) {
+                free(objs.p);
+                snprintf(err, errlen, "copy source: %s",
+                         sources->paths[i]);
+                goto done;
+            }
+
+            if (sb_printf(&objs, " build/obj_%03d.o", i) != 0) {
+                free(objs.p);
+                snprintf(err, errlen, "object list allocation failed");
+                goto done;
+            }
+        }
+
+        /* Preserve original headers in the extracted source tree. */
+        for (int i = 0; i < headers->n; i++) {
+            char rel[MAX_PATH];
+
+            if (source_relative_path(src_dir, headers->paths[i],
+                                     rel, sizeof(rel)) != 0) {
+                free(objs.p);
+                snprintf(err, errlen, "invalid header path: %s",
+                         headers->paths[i]);
+                goto done;
+            }
+
+            int pn = snprintf(p, sizeof(p), "%s/src/%s", out_dir, rel);
+            if (pn < 0 || (size_t)pn >= sizeof(p) ||
+                make_parent_dirs(p) != 0) {
+                free(objs.p);
+                snprintf(err, errlen, "create header directory: %s", rel);
+                goto done;
+            }
+
+            if (copy_file(headers->paths[i], p) != 0) {
+                free(objs.p);
+                snprintf(err, errlen, "copy header: %s",
+                         headers->paths[i]);
+                goto done;
+            }
         }
 
         sbuf map = {0};
@@ -279,7 +405,31 @@ int mxuti_libextract(const char *src_dir, const char *out_dir,
         sbuf mk = {0};
         sb_puts(&mk, "CC ?= cc\n");
         sb_puts(&mk, "CFLAGS ?= -std=c11 -O3 -flto -fPIC \\\n");
-        sb_puts(&mk, "          -ffunction-sections -fdata-sections -Iinclude\n");
+        sb_puts(&mk, "          -ffunction-sections -fdata-sections -Iinclude -Isrc");
+        for (int i = 0; i < headers->n; i++) {
+            char rel[MAX_PATH];
+
+            if (source_relative_path(src_dir, headers->paths[i],
+                                     rel, sizeof(rel)) != 0) {
+                free(mk.p);
+                free(objs.p);
+                snprintf(err, errlen, "invalid header path: %s",
+                         headers->paths[i]);
+                goto done;
+            }
+
+            char *slash = strrchr(rel, '/');
+            if (slash) {
+                *slash = 0;
+                if (sb_printf(&mk, " -I\"src/%s\"", rel) != 0) {
+                    free(mk.p);
+                    free(objs.p);
+                    snprintf(err, errlen, "include path allocation failed");
+                    goto done;
+                }
+            }
+        }
+        sb_puts(&mk, "\n");
         sb_puts(&mk, "LDFLAGS = -Wl,--gc-sections -Wl,-Bsymbolic-functions \\\n");
         sb_puts(&mk, "          -Wl,--version-script=exports.map\n");
         sb_puts(&mk, "BUILD := build\n");
@@ -290,13 +440,36 @@ int mxuti_libextract(const char *src_dir, const char *out_dir,
         sb_puts(&mk, "\n\t@mkdir -p $(BUILD)\n");
         sb_printf(&mk, "\t$(CC) -shared -Wl,-soname,lib%s.so -o $@ $^ $(LDFLAGS)\n\n", libname);
         for (int i = 0; i < sources->n; i++) {
-            char base[256];
-            path_basename(sources->paths[i], base, sizeof(base));
-            char objname[260];
-            snprintf(objname, sizeof(objname), "%.*s.o", (int)(strlen(base) - 2), base);
-            sb_printf(&mk, "build/%s: src/%s\n", objname, base);
-            sb_puts(&mk, "\t@mkdir -p $(BUILD)\n");
-            sb_printf(&mk, "\t$(CC) $(CFLAGS) -c -o $@ src/%s\n\n", base);
+            char rel[MAX_PATH];
+            char source_path[MAX_PATH + 5];
+
+            if (source_relative_path(src_dir, sources->paths[i],
+                                     rel, sizeof(rel)) != 0) {
+                free(mk.p);
+                free(objs.p);
+                snprintf(err, errlen, "invalid source path: %s",
+                         sources->paths[i]);
+                goto done;
+            }
+
+            int pn = snprintf(source_path, sizeof(source_path),
+                              "src/%s", rel);
+            if (pn < 0 || (size_t)pn >= sizeof(source_path)) {
+                free(mk.p);
+                free(objs.p);
+                snprintf(err, errlen, "source path too long");
+                goto done;
+            }
+
+            if (sb_printf(&mk, "build/obj_%03d.o: %s\n", i,
+                          source_path) != 0 ||
+                sb_puts(&mk, "\t@mkdir -p $(BUILD)\n") != 0 ||
+                sb_printf(&mk, "\t$(CC) $(CFLAGS) -c -o $@ $<\n\n") != 0) {
+                free(mk.p);
+                free(objs.p);
+                snprintf(err, errlen, "Makefile allocation failed");
+                goto done;
+            }
         }
         sb_puts(&mk, "clean:\n\trm -rf build\n");
         snprintf(p, sizeof(p), "%s/Makefile", out_dir);

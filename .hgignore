@@ -1,0 +1,31 @@
+# Build artifacts
+build/
+dist/
+
+# Compiled objects
+*.o
+*.a
+*.so
+*.so.*
+*.deb
+
+# Editor / temp backups
+*.bak
+*.bak.*
+*.before-*
+*~
+*.orig
+*.rej
+
+# Test fixtures with random names
+/tmp/
+
+# Embedded foreign version control — do not track
+.git/
+.mvcs/
+
+# Local session data
+sessions/
+harvest/
+logs/
+offload/

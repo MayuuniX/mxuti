@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MXFDL-1.0 */
 #ifndef MXUTI_GENERATOR_H
 #define MXUTI_GENERATOR_H
 #include <stddef.h>

@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MXFDL-1.0 */
 #ifndef MXUTI_SCANNER_H
 #define MXUTI_SCANNER_H
 #include <stddef.h>
@@ -55,7 +56,16 @@ typedef struct {
     char name[128];
     char version[64];
     char formats[64];
+    char category[48];
     char installed[16];
+    char availability[16];
+    char description[256];
+    char purpose[128];
+    char origin[128];
+    char install_location[512];
+    char architecture[32];
+    char abi[64];
+    char dependencies[512];
     char license[64];
     char doc_dir[512];
     int  has_source;

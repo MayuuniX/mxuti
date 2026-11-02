@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MXFDL-1.0 */
 #define _POSIX_C_SOURCE 200809L
 #include "mxuti/generator.h"
 #include "mxuti/jcs.h"
@@ -80,7 +81,38 @@ static int sb_json_string(sbuf *s, const char *str) {
 /* --- spec parsing --- */
 
 #define MAX_FUNCS   16
+
 #define MAX_PARAMS  16
+
+static int valid_c_identifier(const char *s) {
+    static const char *const keywords[] = {
+        "auto", "break", "case", "char", "const", "continue",
+        "default", "do", "double", "else", "enum", "extern",
+        "float", "for", "goto", "if", "inline", "int", "long",
+        "register", "restrict", "return", "short", "signed",
+        "sizeof", "static", "struct", "switch", "typedef",
+        "union", "unsigned", "void", "volatile", "while",
+        "_Alignas", "_Alignof", "_Atomic", "_Bool", "_Complex",
+        "_Generic", "_Imaginary", "_Noreturn", "_Static_assert",
+        "_Thread_local"
+    };
+    size_t i;
+
+    if (!s || !(isalpha((unsigned char)s[0]) || s[0] == '_'))
+        return 0;
+
+    for (i = 1; s[i]; i++) {
+        if (!(isalnum((unsigned char)s[i]) || s[i] == '_'))
+            return 0;
+    }
+
+    for (i = 0; i < sizeof(keywords) / sizeof(keywords[0]); i++) {
+        if (strcmp(s, keywords[i]) == 0)
+            return 0;
+    }
+
+    return 1;
+}
 
 typedef struct {
     const char *name;
@@ -179,6 +211,49 @@ static int spec_parse(mxuti_json *root, spec_t *out, char *err, size_t errlen) {
             out->nfuncs++;
         }
     }
+
+    if (!valid_c_identifier(out->name)) {
+        snprintf(err, errlen, "spec: name must be a valid C identifier");
+        return -1;
+    }
+    if (!valid_c_identifier(out->prefix)) {
+        snprintf(err, errlen, "spec: api.prefix must be a valid C identifier");
+        return -1;
+    }
+
+    for (i = 0; i < (size_t)out->nfuncs; i++) {
+        const func_t *fn = &out->funcs[i];
+        size_t j, k;
+
+        if (!valid_c_identifier(fn->name)) {
+            snprintf(err, errlen, "spec: invalid function name");
+            return -1;
+        }
+
+        for (j = 0; j < (size_t)fn->nparams; j++) {
+            if (!valid_c_identifier(fn->params[j].name)) {
+                snprintf(err, errlen, "spec: invalid parameter name in function '%s'",
+                         fn->name);
+                return -1;
+            }
+
+            for (k = 0; k < j; k++) {
+                if (strcmp(fn->params[j].name, fn->params[k].name) == 0) {
+                    snprintf(err, errlen, "spec: duplicate parameter '%s' in function '%s'",
+                             fn->params[j].name, fn->name);
+                    return -1;
+                }
+            }
+        }
+
+        for (j = 0; j < i; j++) {
+            if (strcmp(fn->name, out->funcs[j].name) == 0) {
+                snprintf(err, errlen, "spec: duplicate function name '%s'", fn->name);
+                return -1;
+            }
+        }
+    }
+
 #undef REQ_STR
     return 0;
 }
@@ -246,7 +321,7 @@ static int gen_source(const spec_t *sp, sbuf *b) {
                 sb_printf(b, "    (void)%s;\n", fn->params[j].name);
             if (strcmp(fn->returns, "void") != 0) {
                 sb_printf(b, "    /* TODO: implement */\n");
-                sb_printf(b, "    return (%s)0;\n", fn->returns);
+                sb_printf(b, "    return (%s){0};\n", fn->returns);
             } else {
                 sb_puts(b, "    /* TODO: implement */\n");
             }
@@ -264,7 +339,7 @@ static int gen_test(const spec_t *sp, sbuf *b) {
     sb_printf(b, "#include \"%s.h\"\n\n", sp->name);
     sb_puts(b, "int main(void) {\n");
     if (sp->nfuncs == 0) {
-        sb_puts(b, "    printf(\"test_%s: OK (no functions declared)\\n\");\n");
+        sb_puts(b, "    puts(\"test: OK (no functions declared)\");\n");
     }
     for (i = 0; i < (size_t)sp->nfuncs; i++) {
         const func_t *fn = &sp->funcs[i];
@@ -277,7 +352,7 @@ static int gen_test(const spec_t *sp, sbuf *b) {
         }
         for (j = 0; j < (size_t)fn->nparams; j++) {
             if (j) sb_puts(b, ", ");
-            sb_printf(b, "(%s)0", fn->params[j].type);
+            sb_printf(b, "(%s){0}", fn->params[j].type);
         }
         if (is_void) {
             sb_puts(b, ");\n");

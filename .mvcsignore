@@ -1,0 +1,9 @@
+build/
+dist/
+*.o
+*.a
+*.so
+*.deb
+*.sig
+keys/
+demo/

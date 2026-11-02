@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MXFDL-1.0 */
 #define _POSIX_C_SOURCE 200809L
 #include "mxuti/scanner.h"
 #include "mxuti/jcs.h"
@@ -492,14 +493,43 @@ static mxuti_catalogue_entry *cat_get(mxuti_catalogue_result *r, const char *nam
     memset(e, 0, sizeof(*e));
     path_copy(e->name, sizeof(e->name), name);
     snprintf(e->installed, sizeof(e->installed), "none");
+    snprintf(e->availability, sizeof(e->availability), "available");
+    snprintf(e->abi, sizeof(e->abi), "unknown");
     iso_now(e->discovered_at, sizeof(e->discovered_at));
     return e;
 }
 
 static void cat_add_format(mxuti_catalogue_entry *e, const char *fmt) {
+    if (!e || !fmt || !fmt[0]) return;
     if (strstr(e->formats, fmt)) return;
-    if (e->formats[0]) strncat(e->formats, ",", sizeof(e->formats) - strlen(e->formats) - 1);
-    strncat(e->formats, fmt, sizeof(e->formats) - strlen(e->formats) - 1);
+
+    if (e->formats[0])
+        strncat(e->formats, ",",
+                sizeof(e->formats) - strlen(e->formats) - 1);
+
+    strncat(e->formats, fmt,
+            sizeof(e->formats) - strlen(e->formats) - 1);
+
+    const char *category = NULL;
+
+    if (!strcmp(fmt, "source"))
+        category = "User Project";
+    else if (!strcmp(fmt, "desktop"))
+        category = "Desktop Application";
+    else if (!strcmp(fmt, "binary"))
+        category = "CLI Utility";
+    else if (!strcmp(fmt, "appimage"))
+        category = "Portable Application";
+    else if (!strcmp(fmt, "cosmocc"))
+        category = "Cosmo Application";
+    else if (!strcmp(fmt, "deb") || !strcmp(fmt, "deb-package"))
+        category = "Debian Package";
+
+    if (category &&
+        (!e->category[0] ||
+         !strcmp(e->category, "Unclassified") ||
+         !strcmp(e->category, "User Project")))
+        path_copy(e->category, sizeof(e->category), category);
 }
 
 static int has_file(const char *dir, const char *fname, char *out, size_t outlen) {
@@ -564,6 +594,8 @@ static void scan_apps_shallow(mxuti_catalogue_result *r, const char *base) {
             cat_add_format(e, "source");
             cat_add_source(e, path);
             e->has_source = 1;
+            if (!e->origin[0])
+                path_copy(e->origin, sizeof(e->origin), "local filesystem");
         } else if (S_ISREG(st.st_mode)) {
             size_t n = strlen(ent->d_name);
             char name[128] = {0};
@@ -573,7 +605,12 @@ static void scan_apps_shallow(mxuti_catalogue_result *r, const char *base) {
                 name[i] = 0;
                 if (name_safe(name)) {
                     mxuti_catalogue_entry *e = cat_get(r, name);
-                    if (e) { cat_add_format(e, "deb"); cat_add_source(e, path); }
+                    if (e) {
+                        cat_add_format(e, "deb");
+                        cat_add_source(e, path);
+                        if (!e->origin[0])
+                            path_copy(e->origin, sizeof(e->origin), "local filesystem");
+                    }
                 }
             } else if (n > 9 && !strcmp(ent->d_name + n - 9, ".AppImage")) {
                 size_t i = 0;
@@ -581,7 +618,12 @@ static void scan_apps_shallow(mxuti_catalogue_result *r, const char *base) {
                 name[i] = 0;
                 if (name_safe(name)) {
                     mxuti_catalogue_entry *e = cat_get(r, name);
-                    if (e) { cat_add_format(e, "appimage"); cat_add_source(e, path); }
+                    if (e) {
+                        cat_add_format(e, "appimage");
+                        cat_add_source(e, path);
+                        if (!e->origin[0])
+                            path_copy(e->origin, sizeof(e->origin), "local filesystem");
+                    }
                 }
             } else if ((n > 4 && !strcmp(ent->d_name + n - 4, ".com")) ||
                        (n > 4 && !strcmp(ent->d_name + n - 4, ".ape"))) {
@@ -590,7 +632,12 @@ static void scan_apps_shallow(mxuti_catalogue_result *r, const char *base) {
                 name[i] = 0;
                 if (name_safe(name)) {
                     mxuti_catalogue_entry *e = cat_get(r, name);
-                    if (e) { cat_add_format(e, "cosmocc"); cat_add_source(e, path); }
+                    if (e) {
+                        cat_add_format(e, "cosmocc");
+                        cat_add_source(e, path);
+                        if (!e->origin[0])
+                            path_copy(e->origin, sizeof(e->origin), "local filesystem");
+                    }
                 }
             }
         }
@@ -615,6 +662,10 @@ static void scan_bin_dir(mxuti_catalogue_result *r, const char *base, int create
         if (!e) continue;
         cat_add_format(e, "binary");
         cat_add_source(e, path);
+        path_copy(e->install_location, sizeof(e->install_location), path);
+        if (!e->origin[0])
+            path_copy(e->origin, sizeof(e->origin), "local filesystem");
+        path_copy(e->availability, sizeof(e->availability), "installed");
     }
     closedir(d);
 }
@@ -637,6 +688,19 @@ static void scan_desktop_dir(mxuti_catalogue_result *r, const char *base, int cr
         if (!e) continue;
         cat_add_format(e, "desktop");
         cat_add_source(e, path);
+        path_copy(e->install_location, sizeof(e->install_location), path);
+        if (!e->origin[0])
+            path_copy(e->origin, sizeof(e->origin), "desktop entry");
+        path_copy(e->availability, sizeof(e->availability), "installed");
+
+        if (!strcmp(e->installed, "none")) {
+            if (!strcmp(base, "/usr/share/applications") ||
+                !strcmp(base, "/usr/local/share/applications"))
+                path_copy(e->installed, sizeof(e->installed), "system-app");
+            else
+                path_copy(e->installed, sizeof(e->installed), "user-app");
+        }
+
         /* read Comment= */
         size_t llen = 0;
         char *data = read_file(path, &llen);
@@ -646,8 +710,10 @@ static void scan_desktop_dir(mxuti_catalogue_result *r, const char *base, int cr
                 if (!strncmp(line, "Comment=", 8)) {
                     char *nl = strchr(line, '\n');
                     if (nl) *nl = 0;
-                    if (!e->license[0]) { /* reuse license field for nothing else yet */ }
-                    (void)line;
+                    if (nl) *nl = 0;
+                    path_copy(e->description, sizeof(e->description), line + 8);
+                    if (!e->purpose[0])
+                        path_copy(e->purpose, sizeof(e->purpose), line + 8);
                     break;
                 }
                 line = strchr(line, '\n');
@@ -704,12 +770,148 @@ static void scan_doc_dir(mxuti_catalogue_result *r, const char *base) {
     closedir(d);
 }
 
+
+/* Discover installed Debian packages through dpkg's package database. */
+static void classify_dpkg_entry(
+    mxuti_catalogue_entry *e,
+    const char *section,
+    const char *priority,
+    const char *essential,
+    const char *synopsis
+) {
+    if (!e) return;
+
+    const char *sec = section ? strrchr(section, '/') : NULL;
+    sec = sec ? sec + 1 : (section ? section : "");
+
+    if (!strcmp(sec, "libdevel")) {
+        path_copy(e->category, sizeof(e->category), "Development Library");
+    } else if (!strcmp(sec, "libs") ||
+               !strcmp(sec, "interpreters")) {
+        path_copy(e->category, sizeof(e->category), "Shared Library");
+    } else if (!strcmp(sec, "doc")) {
+        path_copy(e->category, sizeof(e->category), "Documentation");
+    } else if (!strcmp(sec, "devel")) {
+        path_copy(e->category, sizeof(e->category), "Development Tool");
+    } else if (!strcmp(sec, "utils")) {
+        path_copy(e->category, sizeof(e->category), "CLI Utility");
+    } else if ((essential && !strcmp(essential, "yes")) ||
+               (priority && (!strcmp(priority, "required") ||
+                             !strcmp(priority, "important"))) ||
+               !strcmp(sec, "admin") ||
+               !strcmp(sec, "base") ||
+               !strcmp(sec, "kernel")) {
+        path_copy(e->category, sizeof(e->category), "System Component");
+    } else if (!strcmp(sec, "x11") ||
+               !strcmp(sec, "gnome") ||
+               !strcmp(sec, "kde") ||
+               !strcmp(sec, "games") ||
+               !strcmp(sec, "graphics") ||
+               !strcmp(sec, "sound") ||
+               !strcmp(sec, "video") ||
+               !strcmp(sec, "web") ||
+               !strcmp(sec, "net")) {
+        path_copy(e->category, sizeof(e->category), "Application");
+    } else if (synopsis && strstr(synopsis, "library")) {
+        path_copy(e->category, sizeof(e->category), "Shared Library");
+    } else {
+        path_copy(e->category, sizeof(e->category), "Debian Package");
+    }
+}
+
+static void scan_dpkg_packages(mxuti_catalogue_result *r) {
+    FILE *fp = popen(
+        "dpkg-query -W -f='${binary:Package}\\t${Version}\\t${db:Status-Status}\\t${Section}\\t${Priority}\\t${Essential}\\t${binary:Synopsis}\\t${Architecture}\\t${Depends}\\t${Origin}\\n' 2>/dev/null",
+        "r"
+    );
+    if (!fp) return;
+
+    char line[4096];
+
+    while (fgets(line, sizeof(line), fp)) {
+        char *fields[10];
+        char *cursor = line;
+        int valid = 1;
+
+        for (int i = 0; i < 9; i++) {
+            fields[i] = cursor;
+            char *tab = strchr(cursor, '\t');
+            if (!tab) {
+                valid = 0;
+                break;
+            }
+            *tab = 0;
+            cursor = tab + 1;
+        }
+
+        if (!valid) continue;
+
+        fields[9] = cursor;
+        fields[9][strcspn(fields[9], "\r\n")] = 0;
+
+        char *name = fields[0];
+        char *version = fields[1];
+        char *status = fields[2];
+        char *section = fields[3];
+        char *priority = fields[4];
+        char *essential = fields[5];
+        char *synopsis = fields[6];
+        char *architecture = fields[7];
+        char *dependencies = fields[8];
+        char *origin = fields[9];
+
+        if (strcmp(status, "installed") != 0) continue;
+
+        char *arch = strchr(name, ':');
+        if (arch) *arch = 0;
+
+        if (!name_safe(name)) continue;
+
+        mxuti_catalogue_entry *e = cat_get(r, name);
+        if (!e) break;
+
+        int has_available_artifact =
+            strstr(e->formats, "source") != NULL ||
+            strstr(e->formats, "deb") != NULL ||
+            strstr(e->formats, "appimage") != NULL ||
+            strstr(e->formats, "cosmocc") != NULL;
+
+        cat_add_format(e, "deb-package");
+
+        if (!e->version[0] && version[0])
+            path_copy(e->version, sizeof(e->version), version);
+
+        if (!strcmp(e->installed, "none"))
+            path_copy(e->installed, sizeof(e->installed), "system-package");
+
+        path_copy(e->availability, sizeof(e->availability),
+                  has_available_artifact ? "both" : "installed");
+        if (synopsis[0]) {
+            path_copy(e->description, sizeof(e->description), synopsis);
+            path_copy(e->purpose, sizeof(e->purpose), synopsis);
+        }
+        if (architecture[0])
+            path_copy(e->architecture, sizeof(e->architecture), architecture);
+        if (dependencies[0])
+            path_copy(e->dependencies, sizeof(e->dependencies), dependencies);
+        if (origin[0])
+            path_copy(e->origin, sizeof(e->origin), origin);
+        else if (!e->origin[0])
+            path_copy(e->origin, sizeof(e->origin), "dpkg package database");
+
+        classify_dpkg_entry(e, section, priority, essential, synopsis);
+    }
+
+    pclose(fp);
+}
+
 static void detect_installed(mxuti_catalogue_result *r) {
     /* Check ~/.local/bin, /usr/bin, /usr/local/bin for each name */
     const char *home = getenv("HOME");
     char buf[4096];
     for (int i = 0; i < r->n_entries; i++) {
         mxuti_catalogue_entry *e = &r->entries[i];
+        if (strcmp(e->installed, "none") != 0) continue;
         if (home) {
             snprintf(buf, sizeof(buf), "%s/.local/bin/%s", home, e->name);
             if (access(buf, X_OK) == 0) {
@@ -763,10 +965,13 @@ int mxuti_catalogue_discover(const char **extra_paths, int n_extra,
 
     /* Desktop entries: user creates; system enriches only */
     snprintf(p, sizeof(p), "%s/.local/share/applications", home); scan_desktop_dir(out, p, 1);
-    scan_desktop_dir(out, "/usr/share/applications", 0);
+    scan_desktop_dir(out, "/usr/share/applications", 1);
 
     /* Installed docs */
     scan_doc_dir(out, "/usr/share/doc");
+
+    /* Installed Debian packages, including libraries and CLI tools */
+    scan_dpkg_packages(out);
 
     /* Extra paths from caller */
     for (int i = 0; i < n_extra; i++) scan_apps_shallow(out, extra_paths[i]);
@@ -776,7 +981,8 @@ int mxuti_catalogue_discover(const char **extra_paths, int n_extra,
     /* Drop entries with no sources (nothing found) */
     int w = 0;
     for (int i = 0; i < out->n_entries; i++) {
-        if (out->entries[i].n_sources > 0) {
+        if (out->entries[i].n_sources > 0 ||
+            strcmp(out->entries[i].installed, "none") != 0) {
             if (w != i) out->entries[w] = out->entries[i];
             w++;
         }
@@ -867,29 +1073,55 @@ int mxuti_catalogue_write_tinydata(const mxuti_catalogue_result *r,
     for (int i = 0; i < r->n_entries; i++) {
         const mxuti_catalogue_entry *e = &r->entries[i];
 
-        /* Build JSON payload */
-        char payload[4096];
-        int n = snprintf(payload, sizeof(payload),
-            "{\"name\":\"%s\",\"installed\":\"%s\",\"formats\":\"%s\","
-            "\"has_source\":%s,\"license\":\"%s\",\"discovered_at\":\"%s\",\"sources\":[",
-            e->name, e->installed, e->formats,
-            e->has_source ? "true" : "false",
-            e->license[0] ? e->license : "unknown",
-            e->discovered_at);
-        if (n < 0 || (size_t)n >= sizeof(payload)) continue;
-        for (int j = 0; j < e->n_sources && (size_t)n < sizeof(payload) - 10; j++) {
-            n += snprintf(payload + n, sizeof(payload) - n,
-                          "%s\"%s\"", j ? "," : "", e->sources[j]);
-        }
-        if ((size_t)n >= sizeof(payload) - 3) continue;
-        n += snprintf(payload + n, sizeof(payload) - n, "]}");
+        sbuf payload = {0};
 
-        const char *argv[] = { td_cli, "@mxuti", "put", e->name, payload, NULL };
-        char lerr[256];
-        if (run_cli(argv, lerr, sizeof(lerr)) != 0) {
-            /* Non-fatal: continue writing others */
-            continue;
+        sb_puts(&payload, "{\"name\":");
+        sb_json(&payload, e->name);
+        sb_puts(&payload, ",\"installed\":");
+        sb_json(&payload, e->installed);
+        sb_puts(&payload, ",\"availability\":");
+        sb_json(&payload, e->availability);
+        sb_puts(&payload, ",\"category\":");
+        sb_json(&payload, e->category);
+        sb_puts(&payload, ",\"formats\":");
+        sb_json(&payload, e->formats);
+        sb_puts(&payload, ",\"description\":");
+        sb_json(&payload, e->description);
+        sb_puts(&payload, ",\"purpose\":");
+        sb_json(&payload, e->purpose);
+        sb_puts(&payload, ",\"origin\":");
+        sb_json(&payload, e->origin);
+        sb_puts(&payload, ",\"install_location\":");
+        sb_json(&payload, e->install_location);
+        sb_puts(&payload, ",\"architecture\":");
+        sb_json(&payload, e->architecture);
+        sb_puts(&payload, ",\"abi\":");
+        sb_json(&payload, e->abi);
+        sb_puts(&payload, ",\"dependencies\":");
+        sb_json(&payload, e->dependencies);
+        sb_puts(&payload, ",\"has_source\":");
+        sb_puts(&payload, e->has_source ? "true" : "false");
+        sb_puts(&payload, ",\"license\":");
+        sb_json(&payload, e->license[0] ? e->license : "unknown");
+        sb_puts(&payload, ",\"discovered_at\":");
+        sb_json(&payload, e->discovered_at);
+        sb_puts(&payload, ",\"sources\":[");
+        for (int j = 0; j < e->n_sources; j++) {
+            if (j) sb_puts(&payload, ",");
+            sb_json(&payload, e->sources[j]);
         }
+        sb_puts(&payload, "]}");
+
+        if (!payload.p) continue;
+
+        const char *argv[] = {
+            td_cli, "@mxuti", "put", e->name, payload.p, NULL
+        };
+        char lerr[256];
+        int rc = run_cli(argv, lerr, sizeof(lerr));
+        free(payload.p);
+
+        if (rc != 0) continue;
         (*n_new)++;
     }
     (void)err; (void)errlen;
@@ -914,18 +1146,22 @@ int mxuti_catalogue_to_text(const mxuti_catalogue_result *r,
                              char **out, size_t *out_len,
                              char *err, size_t errlen) {
     sbuf b = {0};
-    sb_printf(&b, "%-22s %-10s %-22s %-7s %s\n",
-              "NAME", "INSTALLED", "FORMATS", "SOURCE", "SOURCES");
-    sb_printf(&b, "---------------------- ---------- ---------------------- "
-                  "------- ------------------------------\n");
+    sb_printf(&b, "%-22s %-24s %-10s %-12s %-10s %-10s %-7s %s\n",
+              "NAME", "CATEGORY", "STATUS", "ARCH", "ABI",
+              "LICENSE", "SOURCE", "DESCRIPTION");
+    sb_printf(&b, "---------------------- ------------------------ ---------- "
+                  "------------ ---------- ---------- ------- ------------------------------\n");
     for (int i = 0; i < r->n_entries; i++) {
         const mxuti_catalogue_entry *e = &r->entries[i];
-        sb_printf(&b, "%-22s %-10s %-22s %-7s %d\n",
+        sb_printf(&b, "%-22s %-24s %-10s %-12s %-10s %-10s %-7s %s\n",
                   e->name,
-                  e->installed,
-                  e->formats[0] ? e->formats : "-",
+                  e->category,
+                  e->availability[0] ? e->availability : e->installed,
+                  e->architecture[0] ? e->architecture : "-",
+                  e->abi[0] ? e->abi : "unknown",
+                  e->license[0] ? e->license : "-",
                   e->has_source ? "yes" : "-",
-                  e->n_sources);
+                  e->description[0] ? e->description : "-");
     }
     if (r->n_entries == 0) sb_puts(&b, "(no MayuuniX apps discovered)\n");
     *out = b.p; *out_len = b.len;
@@ -943,7 +1179,16 @@ int mxuti_catalogue_to_json(const mxuti_catalogue_result *r,
         if (i) sb_puts(&b, ",");
         sb_puts(&b, "{\"name\":"); sb_json(&b, e->name);
         sb_puts(&b, ",\"installed\":"); sb_json(&b, e->installed);
+        sb_puts(&b, ",\"category\":"); sb_json(&b, e->category);
         sb_puts(&b, ",\"formats\":"); sb_json(&b, e->formats);
+        sb_puts(&b, ",\"availability\":"); sb_json(&b, e->availability);
+        sb_puts(&b, ",\"description\":"); sb_json(&b, e->description);
+        sb_puts(&b, ",\"purpose\":"); sb_json(&b, e->purpose);
+        sb_puts(&b, ",\"origin\":"); sb_json(&b, e->origin);
+        sb_puts(&b, ",\"install_location\":"); sb_json(&b, e->install_location);
+        sb_puts(&b, ",\"architecture\":"); sb_json(&b, e->architecture);
+        sb_puts(&b, ",\"abi\":"); sb_json(&b, e->abi);
+        sb_puts(&b, ",\"dependencies\":"); sb_json(&b, e->dependencies);
         sb_puts(&b, ",\"has_source\":");
         sb_puts(&b, e->has_source ? "true" : "false");
         sb_puts(&b, ",\"license\":"); sb_json(&b, e->license);

@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MXFDL-1.0 */
 #include "mxuti/jcs.h"
 #include <ctype.h>
 #include <stdint.h>

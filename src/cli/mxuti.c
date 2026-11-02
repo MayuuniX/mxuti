@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MXFDL-1.0 */
 #define _POSIX_C_SOURCE 200809L
 #include <stdio.h>
 #include <stdlib.h>
@@ -12,6 +13,8 @@
 #include "mxuti/packager.h"
 #include "mxuti/scanner.h"
 #include "mxuti/libextract.h"
+#include "mxuti/knowledge.h"
+#include "mxuti/knowledge.h"
 
 #define MXUTI_VERSION "0.1.0-dev"
 
@@ -28,6 +31,12 @@ static int usage(void) {
         "  mxuti generate package deb <manifest> [--outdir <dir>] [--install]\n"
         "  mxuti scan <path> [--json]\n"
         "  mxuti libextract <src-dir> <out-dir> [--name <name>]\n"
+        "  mxuti knowledge record <id> <name> <version> <sha256|unknown> <observed|inferred|unknown> <statement> <evidence>\n"
+        "  mxuti knowledge list\n"
+        "  mxuti knowledge export <file>\n"
+        "  mxuti knowledge record <id> <name> <version> <sha256|unknown> <observed|inferred|unknown> <statement> <evidence>\n"
+        "  mxuti knowledge list\n"
+        "  mxuti knowledge export <file>\n"
         "  mxuti manifest canonicalize <file>\n"
         "  mxuti manifest digest <file>\n"
         "  mxuti manifest sign <file> <private-key>\n"
@@ -306,6 +315,46 @@ static int cmd_catalogue(int argc, char **argv) {
     return 0;
 }
 
+
+static int cmd_knowledge(int argc, char **argv) {
+    char err[512];
+
+    if (argc < 1) return usage();
+
+    if (!strcmp(argv[0], "record")) {
+        if (argc != 8) return usage();
+        if (mxuti_knowledge_record(argv[1], argv[2], argv[3], argv[4],
+                argv[5], argv[6], argv[7], err, sizeof(err)) != 0) {
+            fprintf(stderr, "mxuti: knowledge record failed: %s\n", err);
+            return 1;
+        }
+        puts("Knowledge record appended.");
+        return 0;
+    }
+
+    if (!strcmp(argv[0], "list")) {
+        if (argc != 1) return usage();
+        if (mxuti_knowledge_list(err, sizeof(err)) != 0) {
+            fprintf(stderr, "mxuti: knowledge list failed: %s\n", err);
+            return 1;
+        }
+        return 0;
+    }
+
+    if (!strcmp(argv[0], "export")) {
+        if (argc != 2) return usage();
+        if (mxuti_knowledge_export(argv[1], err, sizeof(err)) != 0) {
+            fprintf(stderr, "mxuti: knowledge export failed: %s\n", err);
+            return 1;
+        }
+        printf("Knowledge exported to %s\n", argv[1]);
+        return 0;
+    }
+
+    return usage();
+}
+
+
 static int cmd_about(const char *prog, int argc, char **argv) {
     int want_json = 0;
     for (int i = 0; i < argc; i++) {
@@ -335,7 +384,7 @@ static int cmd_about(const char *prog, int argc, char **argv) {
         printf("\"binary_sha256\":\"%s\",", self_hash);
         printf("\"build_date\":\"%s\",", __DATE__);
         printf("\"build_time\":\"%s\",", __TIME__);
-        printf("\"license\":\"MIT\",");
+        printf("\"license\":\"MayuuniX-Open-Licence-2.0\",");
         printf("\"features\":[");
         printf("\"SHA-256 FIPS 180-4\",");
         printf("\"RFC 8785 JCS\",");
@@ -355,7 +404,7 @@ static int cmd_about(const char *prog, int argc, char **argv) {
     printf("Binary:    %s\n", self_path);
     printf("SHA-256:   %s\n", self_hash);
     printf("Built:     %s %s\n", __DATE__, __TIME__);
-    printf("License:   MIT (engine). Generated artifacts use their own declared license.\n\n");
+    printf("License:   MayuuniX Open Licence v2.0 (South Africa). Generated artifacts use their own declared license.\n\n");
     printf("Features:\n");
     printf("  * SHA-256 hashing (FIPS 180-4 test vectors)\n");
     printf("  * RFC 8785 JSON canonicalization\n");
@@ -448,6 +497,8 @@ static int cmd_generate_package_deb(int argc, char **argv);
 int main(int argc, char **argv) {
     if (argc < 2) return usage();
     if (!strcmp(argv[1], "version")) { printf("mxuti %s\n", MXUTI_VERSION); return 0; }
+    if (!strcmp(argv[1], "knowledge")) return cmd_knowledge(argc - 2, argv + 2);
+    if (!strcmp(argv[1], "knowledge")) return cmd_knowledge(argc - 2, argv + 2);
     if (!strcmp(argv[1], "about")) return cmd_about(argv[0], argc - 2, argv + 2);
     if (!strcmp(argv[1], "catalogue") && argc >= 3)
         return cmd_catalogue(argc - 2, argv + 2);
