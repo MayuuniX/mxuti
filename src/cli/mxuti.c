@@ -16,7 +16,7 @@
 #include "mxuti/knowledge.h"
 #include "mxuti/knowledge.h"
 
-#define MXUTI_VERSION "0.1.0-dev"
+#define MXUTI_VERSION "1.0.0"
 
 static int usage(void) {
     fprintf(stderr,

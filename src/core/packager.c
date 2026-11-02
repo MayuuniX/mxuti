@@ -500,7 +500,7 @@ int mxuti_package_deb(const char *manifest_path,
     rc = 0;
 
 cleanup:
-    { char cmd[256]; snprintf(cmd, sizeof(cmd), "rm -rf '%s'", staging_root); (void)system(cmd); }
+    { char cmd[1024]; if (snprintf(cmd, sizeof(cmd), "rm -rf '%s'", staging_root) >= (int)sizeof(cmd)) { /* path too long */ } else { (void)system(cmd); } }
     free(control_rt.p); free(control_dv.p); free(receipt.p);
     mxuti_json_free(root);
     free(man_data);
