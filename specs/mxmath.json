@@ -1,0 +1,19 @@
+{
+  "schema": "mxuti.library-spec.v1",
+  "name": "mxmath",
+  "version": "1.0.0",
+  "namespace_id": "mx:lib:mxmath",
+  "license": "MXFDL-1.0",
+  "target": "linux-amd64",
+  "api": {
+    "prefix": "mxmath",
+    "functions": [
+      {"name": "min",    "returns": "int", "params": [{"name": "a", "type": "int"}, {"name": "b", "type": "int"}], "stub_body": "return a < b ? a : b;"},
+      {"name": "max",    "returns": "int", "params": [{"name": "a", "type": "int"}, {"name": "b", "type": "int"}], "stub_body": "return a > b ? a : b;"},
+      {"name": "clamp",  "returns": "int", "params": [{"name": "v", "type": "int"}, {"name": "lo", "type": "int"}, {"name": "hi", "type": "int"}], "stub_body": "if (v < lo) return lo; if (v > hi) return hi; return v;"},
+      {"name": "abs",    "returns": "int", "params": [{"name": "v", "type": "int"}], "stub_body": "return v < 0 ? -v : v;"},
+      {"name": "sign",   "returns": "int", "params": [{"name": "v", "type": "int"}], "stub_body": "if (v > 0) return 1; if (v < 0) return -1; return 0;"},
+      {"name": "pct",    "returns": "int", "params": [{"name": "part", "type": "int"}, {"name": "total", "type": "int"}], "stub_body": "if (total <= 0) return 0; return part * 100 / total;"}
+    ]
+  }
+}
